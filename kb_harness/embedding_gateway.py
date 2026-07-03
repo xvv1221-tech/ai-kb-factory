@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,6 +19,10 @@ from kb_harness.tool_result import utc_now
 from kb_harness.vector_utils import fake_embedding
 
 
+class RealEmbeddingRequiredError(RuntimeError):
+    """Raised when real embedding was required but unavailable or failed."""
+
+
 class EmbeddingGateway:
     def __init__(
         self,
@@ -26,24 +31,32 @@ class EmbeddingGateway:
         mode: str,
         provider: str | None = None,
         model: str | None = None,
-        dimensions: int = 32,
+        dimensions: int | None = None,
+        require_real: bool = False,
     ) -> None:
         self.workspace = resolve_workspace(workspace)
         ensure_workspace_logs(self.workspace)
         config = load_embedding_config(self.workspace, provider_override=provider)
         self.requested_mode = mode
         self.mode = mode
+        self.config_type = str(config.get("type") or "fake")
         self.provider = config.get("provider", "fake")
         self.model = model or config.get("model", "fake-embedding")
         self.base_url = config.get("base_url")
         self.api_key = config.get("api_key")
-        self.dimensions = dimensions
+        self.api_key_env = config.get("api_key_env")
+        self.dimensions = dimensions if dimensions is not None else config.get("dimension") or 32
+        self.request_dimensions = dimensions if dimensions is not None else config.get("dimension")
+        self.timeout_seconds = float(config.get("timeout_seconds") or 60)
+        self.max_retries = int(config.get("max_retries") or 0)
+        self.fallback_to_mock = bool(config.get("fallback_to_mock", True))
+        self.require_real = bool(require_real or config.get("require_real_embedding", False))
         self.fallback_used = False
         if self.mode == "real" and (not self.api_key or not self.base_url or self.provider == "fake"):
-            self.mode = "mock"
-            self.provider = "fake"
-            self.model = "fake-embedding"
-            self.fallback_used = True
+            reason = "real embedding mode requested but provider config or API key is unavailable"
+            if self.require_real or not self.fallback_to_mock:
+                raise RealEmbeddingRequiredError(reason)
+            self._use_mock_fallback()
 
     def embed(self, texts: list[str], *, task_type: str = "embedding") -> list[list[float]]:
         started_at = utc_now()
@@ -57,10 +70,18 @@ class EmbeddingGateway:
             self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status="success", error_code=None, started_at=started_at)
             return vectors
         except Exception as exc:
-            self.mode = "mock"
-            self.provider = "fake"
-            self.model = "fake-embedding"
-            self.fallback_used = True
+            if self.require_real or not self.fallback_to_mock:
+                self.log_call(
+                    task_type=task_type,
+                    input_tokens=input_tokens,
+                    output_tokens=0,
+                    status="failed",
+                    error_code=type(exc).__name__,
+                    started_at=started_at,
+                    error_message=str(exc),
+                )
+                raise RealEmbeddingRequiredError(str(exc)) from exc
+            self._use_mock_fallback()
             vectors = [fake_embedding(text, dimensions=self.dimensions) for text in texts]
             self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status="failed_fallback_mock", error_code=type(exc).__name__, started_at=started_at, error_message=str(exc))
             return vectors
@@ -68,23 +89,43 @@ class EmbeddingGateway:
     def _embed_real(self, texts: list[str]) -> list[list[float]]:
         url = f"{str(self.base_url).rstrip('/')}/embeddings"
         body = {"model": self.model, "input": texts}
+        if self.request_dimensions:
+            body["dimensions"] = self.request_dimensions
         request = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                raw = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                    raw = json.loads(response.read().decode("utf-8"))
+                    break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+            except Exception as exc:
+                last_error = exc
+                if attempt >= self.max_retries:
+                    raise
+                time.sleep(min(2**attempt, 5))
+        else:
+            raise RuntimeError(str(last_error) if last_error else "embedding request failed")
         data = raw.get("data", [])
         vectors = [item.get("embedding", []) for item in data]
         if len(vectors) != len(texts):
             raise RuntimeError("embedding response length mismatch")
+        if any(not isinstance(vector, list) or not vector for vector in vectors):
+            raise RuntimeError("embedding response contains empty vectors")
         return vectors
+
+    def _use_mock_fallback(self) -> None:
+        self.mode = "mock"
+        self.provider = "fake"
+        self.model = "fake-embedding"
+        self.fallback_used = True
 
     def log_call(
         self,
@@ -114,6 +155,7 @@ class EmbeddingGateway:
                 "error_message": error_message,
                 "embedding_mode": self.mode,
                 "requested_embedding_mode": self.requested_mode,
+                "fallback_used": self.fallback_used,
             },
         )
 
@@ -133,6 +175,12 @@ def load_embedding_config(workspace: Path, provider_override: str | None = None)
     provider = str(provider_override or defaults.get("provider") or gateway.get("provider") or "fake")
     provider_config = providers.get(provider, {}) if isinstance(providers.get(provider), dict) else {}
     api_key_env = str(provider_config.get("api_key_env") or gateway.get("api_key_env") or "EMBEDDING_API_KEY")
+    dimension_value = (
+        provider_config.get("dimension")
+        or provider_config.get("dimensions")
+        or defaults.get("dimension")
+        or defaults.get("dimensions")
+    )
     model_value = (
         provider_config.get("model")
         or provider_config.get("default_model")
@@ -146,7 +194,32 @@ def load_embedding_config(workspace: Path, provider_override: str | None = None)
     )
     return {
         "provider": provider,
+        "type": provider_config.get("type") or gateway.get("type") or "fake",
         "model": model_value or "fake-embedding",
         "base_url": provider_config.get("base_url") or gateway.get("base_url"),
+        "api_key_env": api_key_env,
         "api_key": env.get(api_key_env) or os.environ.get(api_key_env),
+        "dimension": int(dimension_value) if dimension_value not in {None, ""} else None,
+        "timeout_seconds": provider_config.get("timeout_seconds") or defaults.get("timeout_seconds") or defaults.get("timeout") or 60,
+        "max_retries": provider_config.get("max_retries") or defaults.get("max_retries") or 0,
+        "fallback_to_mock": _as_bool(provider_config.get("fallback_to_mock", defaults.get("fallback_to_mock", True)), default=True),
+        "require_real_embedding": _as_bool(
+            provider_config.get("require_real_embedding", defaults.get("require_real_embedding", False)),
+            default=False,
+        ),
     }
+
+
+def _as_bool(value: Any, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    return default

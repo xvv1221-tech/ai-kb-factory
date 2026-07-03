@@ -2,31 +2,59 @@
   "providers": {
     "fake": {
       "type": "fake",
-      "model": "fake-embedding"
+      "model": "fake-embedding",
+      "dimension": 32,
+      "timeout_seconds": 5,
+      "max_retries": 0,
+      "fallback_to_mock": true
     },
     "openai_compatible": {
       "type": "openai_compatible",
       "base_url": "https://api.openai.com/v1",
       "api_key_env": "EMBEDDING_API_KEY",
       "model": "text-embedding-3-small",
-      "default_model": "text-embedding-3-small"
+      "default_model": "text-embedding-3-small",
+      "dimension": 1536,
+      "timeout_seconds": 60,
+      "max_retries": 2,
+      "fallback_to_mock": true
     },
     "deepseek": {
       "type": "openai_compatible",
       "base_url": "https://api.deepseek.com",
       "api_key_env": "DEEPSEEK_API_KEY",
       "model": "deepseek-embedding",
-      "default_model": "deepseek-embedding"
+      "default_model": "deepseek-embedding",
+      "dimension": null,
+      "timeout_seconds": 60,
+      "max_retries": 2,
+      "fallback_to_mock": true
+    },
+    "siliconflow": {
+      "type": "openai_compatible",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "api_key_env": "SILICONFLOW_API_KEY",
+      "model": "Qwen/Qwen3-VL-Embedding-8B",
+      "default_model": "Qwen/Qwen3-VL-Embedding-8B",
+      "dimension": 1024,
+      "timeout_seconds": 60,
+      "max_retries": 2,
+      "fallback_to_mock": false,
+      "require_real_embedding": true
     }
   },
   "defaults": {
     "provider": "fake",
     "model": "fake-embedding",
     "default_model": "fake-embedding",
+    "dimension": null,
     "dimensions": null,
     "batch_size": 32,
     "timeout_seconds": 60,
+    "timeout": 60,
     "max_retries": 2,
+    "fallback_to_mock": true,
+    "require_real_embedding": false,
     "budget_usd_limit": 2.0
   }
 }

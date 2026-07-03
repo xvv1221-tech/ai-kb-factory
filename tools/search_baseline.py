@@ -14,7 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from kb_harness.io_utils import read_jsonl, write_json, write_jsonl
+from kb_harness.embedding_gateway import EmbeddingGateway
+from kb_harness.io_utils import read_json, read_jsonl, write_json, write_jsonl
 from kb_harness.log_utils import safe_log_tool_result
 from kb_harness.path_utils import resolve_workspace, workspace_join
 from kb_harness.text_utils import simple_summary, top_terms
@@ -44,7 +45,11 @@ def main() -> int:
         chunks = read_jsonl(workspace_join(workspace, "chunks/chunks.jsonl"))
         embeddings = {item.get("chunk_id"): item.get("vector") for item in read_jsonl(workspace_join(workspace, "indexes/vector/embeddings.jsonl"))}
         queries = args.query or auto_queries(chunks)
-        records = [search_one(query, chunks, embeddings, top_k=args.top_k) for query in queries]
+        query_vectors, query_embedding_info = build_query_vectors(workspace, queries)
+        records = [
+            search_one(query, chunks, embeddings, query_vector=query_vectors.get(query), top_k=args.top_k)
+            for query in queries
+        ]
         total_results = sum(len(record["results"]) for record in records)
         metrics = {
             "schema_version": "0.1.0",
@@ -57,10 +62,13 @@ def main() -> int:
             "avg_results_per_query": round(total_results / len(records), 4) if records else 0,
             "avg_top_score": round(sum((record["results"][0]["score"] if record["results"] else 0) for record in records) / len(records), 4) if records else 0,
             "passed": bool(chunks and records and total_results),
+            **query_embedding_info,
         }
         warnings = []
         if not metrics["passed"]:
             warnings.append("baseline smoke test did not return results")
+        if metrics.get("query_embedding_mode") == "mock" and metrics.get("index_embedding_mode") == "real":
+            warnings.append("real vector index was searched with mock query embeddings")
 
         if args.dry_run:
             result = build_tool_result(
@@ -108,15 +116,44 @@ def main() -> int:
         return 1
 
 
-def search_one(query: str, chunks: list[dict[str, Any]], embeddings: dict[Any, Any], *, top_k: int) -> dict[str, Any]:
+def build_query_vectors(workspace: Path, queries: list[str]) -> tuple[dict[str, list[float]], dict[str, Any]]:
+    manifest = read_json(workspace_join(workspace, "indexes/vector_manifest.json"), default={}) or {}
+    index_mode = manifest.get("embedding_mode", "mock")
+    dimension = int(manifest.get("dimension") or 32)
+    if index_mode == "real" and manifest.get("fallback_used") is False:
+        gateway = EmbeddingGateway(
+            workspace,
+            mode="real",
+            provider=manifest.get("provider"),
+            model=manifest.get("model"),
+            dimensions=dimension,
+            require_real=True,
+        )
+        vectors = gateway.embed(queries, task_type="search_baseline_query_embedding")
+        return dict(zip(queries, vectors)), {
+            "index_embedding_mode": index_mode,
+            "query_embedding_mode": gateway.mode,
+            "query_embedding_provider": gateway.provider,
+            "query_embedding_model": gateway.model,
+            "query_embedding_fallback_used": gateway.fallback_used,
+        }
+    return {query: fake_embedding(query, dimensions=dimension) for query in queries}, {
+        "index_embedding_mode": index_mode,
+        "query_embedding_mode": "mock",
+        "query_embedding_provider": "fake",
+        "query_embedding_model": "fake-embedding",
+        "query_embedding_fallback_used": False,
+    }
+
+
+def search_one(query: str, chunks: list[dict[str, Any]], embeddings: dict[Any, Any], *, query_vector: list[float] | None, top_k: int) -> dict[str, Any]:
     query_terms = set(tokenize(query))
-    query_vector = fake_embedding(query)
     scored = []
     for chunk in chunks:
         text = str(chunk.get("text", ""))
         lexical = lexical_score(query_terms, text)
         vector = embeddings.get(chunk.get("chunk_id"))
-        vector_score = cosine_similarity(query_vector, vector) if isinstance(vector, list) else 0.0
+        vector_score = cosine_similarity(query_vector or [], vector) if isinstance(vector, list) else 0.0
         score = lexical + max(0.0, vector_score)
         scored.append((score, chunk))
     top = sorted(scored, key=lambda item: item[0], reverse=True)[:top_k]

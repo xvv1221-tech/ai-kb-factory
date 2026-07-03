@@ -124,7 +124,7 @@ class V05ARealGatewayMockedTest(unittest.TestCase):
                 ["govern_documents.py", "--workspace", str(workspace), "--mode", "real", "--provider", "fake", "--task", "all"],
                 ["detect_duplicates.py", "--workspace", str(workspace)],
                 ["build_contextual_chunks.py", "--workspace", str(workspace)],
-                ["build_vector_index.py", "--workspace", str(workspace), "--mode", "real"],
+                ["build_vector_index.py", "--workspace", str(workspace), "--mode", "real", "--provider", "fake"],
                 ["search_baseline.py", "--workspace", str(workspace)],
                 ["generate_wiki_seed.py", "--workspace", str(workspace)],
                 ["generate_build_report.py", "--workspace", str(workspace)],

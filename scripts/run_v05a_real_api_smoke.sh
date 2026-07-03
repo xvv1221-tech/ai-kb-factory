@@ -58,6 +58,10 @@ if [[ -z "${SOURCE_PATH}" || -z "${WORKSPACE}" ]]; then
   exit 2
 fi
 
+if [[ "${PROVIDER}" == "fake" && -z "${EMBEDDING_PROVIDER}" ]]; then
+  EMBEDDING_PROVIDER="fake"
+fi
+
 cd "${REPO_ROOT}"
 
 if [[ ! -d "${SOURCE_PATH}" ]]; then

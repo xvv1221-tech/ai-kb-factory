@@ -1,0 +1,213 @@
+{
+  "version": "0.1.0",
+  "stages": [
+    {
+      "stage_id": "stage_0_init",
+      "name": "项目初始化",
+      "description": "创建 workspace、任务文件、元数据、日志和机器可校验的 Stage Contract。",
+      "requires": [],
+      "produces": [
+        { "path": "AGENT.md", "type": "file", "format": "markdown" },
+        { "path": "task.md", "type": "file", "format": "markdown" },
+        { "path": "stage_contracts.json", "type": "file", "format": "json", "required_fields": ["version", "stages"] },
+        { "path": "workspace_meta.json", "type": "file", "format": "json", "required_fields": ["workspace_id", "project_name", "created_at", "agent_profile_id", "source_path", "status", "tool_versions"] },
+        { "path": "build_plan.md", "type": "file", "format": "markdown" },
+        { "path": "execution_log.md", "type": "file", "format": "markdown" },
+        { "path": "raw_files_manifest.json", "type": "file", "format": "json", "required_fields": ["source_path", "files"] },
+        { "path": "file_inventory.json", "type": "file", "format": "json", "required_fields": ["files"] },
+        { "path": "logs/tool_runs.jsonl", "type": "file", "format": "jsonl", "required_fields": ["tool_name", "run_id", "status"] },
+        { "path": "logs/errors.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "logs/llm_calls.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "logs/agent_decisions.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["missing_workspace_meta", "missing_tool_run_log"],
+      "non_blocking_errors": ["source_path_missing"]
+    },
+    {
+      "stage_id": "stage_1_prescan",
+      "name": "预敏感扫描",
+      "requires": [
+        { "path": "task.md", "type": "file", "format": "markdown" },
+        { "path": "workspace_meta.json", "type": "file", "format": "json", "required_fields": ["source_path"] }
+      ],
+      "produces": [
+        { "path": "cost_estimate.md", "type": "file", "format": "markdown" },
+        { "path": "cost_estimate.json", "type": "file", "format": "json", "required_fields": ["summary", "cost_tiers_usd"] },
+        { "path": "review/sensitive_prescan_hits.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["blocked_sensitive_file"],
+      "non_blocking_errors": ["manual_review_required"]
+    },
+    {
+      "stage_id": "stage_2_scan",
+      "name": "全量文件扫描",
+      "requires": [
+        { "path": "cost_estimate.md", "type": "file", "format": "markdown" }
+      ],
+      "produces": [
+        { "path": "file_inventory.json", "type": "file", "format": "json", "required_fields": ["files"] },
+        { "path": "raw_files_manifest.json", "type": "file", "format": "json", "required_fields": ["source_path", "files"] }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["source_unreadable", "hash_failed", "workspace_escape"],
+      "non_blocking_errors": ["unsupported_file_type"]
+    },
+    {
+      "stage_id": "stage_3_parse",
+      "name": "文档解析",
+      "requires": [
+        { "path": "file_inventory.json", "type": "file", "format": "json", "required_fields": ["files"] }
+      ],
+      "produces": [
+        { "path": "parsed/pages", "type": "directory" },
+        { "path": "parsed/tables", "type": "directory" },
+        { "path": "parsed/structures", "type": "directory" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["parse_failed", "missing_source_ref"],
+      "non_blocking_errors": ["partial_parse"]
+    },
+    {
+      "stage_id": "stage_3_5_sensitive_text",
+      "name": "全文敏感扫描",
+      "requires": [
+        { "path": "parsed/pages", "type": "directory" },
+        { "path": "review/sensitive_prescan_hits.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "produces": [
+        { "path": "review/sensitive_text_hits.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["blocked_sensitive_text"],
+      "non_blocking_errors": ["manual_review_required"]
+    },
+    {
+      "stage_id": "stage_4_govern",
+      "name": "AI 资料治理",
+      "requires": [
+        { "path": "parsed/pages", "type": "directory" },
+        { "path": "review/sensitive_text_hits.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "produces": [
+        { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl", "required_fields": ["file_id", "source_file", "category_level1", "category_level2", "confidence", "evidence", "governance_status"] },
+        { "path": "metadata/extracted_facts.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "metadata/relations.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "metadata/industry_glossary.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["gateway_blocked", "missing_evidence", "governance_failed"],
+      "non_blocking_errors": ["low_confidence"]
+    },
+    {
+      "stage_id": "stage_5_dedupe",
+      "name": "去重与版本",
+      "requires": [
+        { "path": "file_inventory.json", "type": "file", "format": "json" },
+        { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl", "optional": true }
+      ],
+      "produces": [
+        { "path": "review/duplicate_report.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["duplicate_resolution_blocked"],
+      "non_blocking_errors": ["duplicate_candidates_found"]
+    },
+    {
+      "stage_id": "stage_6_review",
+      "name": "人工确认",
+      "requires": [
+        { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "review/sensitive_prescan_hits.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "review/sensitive_text_hits.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "produces": [
+        { "path": "review/review_items.jsonl", "type": "file", "format": "jsonl", "required_fields": ["status"] },
+        { "path": "review/correction_rules.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["blocked_review_item"],
+      "non_blocking_errors": ["pending_review_item"]
+    },
+    {
+      "stage_id": "stage_7_chunk",
+      "name": "Contextual Chunk Lite",
+      "requires": [
+        { "path": "parsed/pages", "type": "directory" },
+        { "path": "parsed/structures", "type": "directory" },
+        { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl", "optional": true }
+      ],
+      "produces": [
+        { "path": "chunks/chunks.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["chunk_missing_source_ref", "chunk_build_failed"],
+      "non_blocking_errors": ["oversized_chunk"]
+    },
+    {
+      "stage_id": "stage_8_baseline",
+      "name": "向量索引 + Smoke Test",
+      "requires": [
+        { "path": "chunks/chunks.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "produces": [
+        { "path": "indexes/fts", "type": "directory" },
+        { "path": "indexes/vector", "type": "directory" },
+        { "path": "indexes/vector_manifest.json", "type": "file", "format": "json", "required_fields": ["embedding_mode", "provider", "model", "vector_count", "dimension", "created_at"] },
+        { "path": "retrieval/baseline_smoke_results.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "evals/baseline_metrics.json", "type": "file", "format": "json" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["index_build_failed", "baseline_smoke_failed"],
+      "non_blocking_errors": ["low_smoke_coverage"]
+    },
+    {
+      "stage_id": "stage_9_wiki",
+      "name": "Wiki Seed",
+      "requires": [
+        { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl", "optional": true },
+        { "path": "file_inventory.json", "type": "file", "format": "json" }
+      ],
+      "produces": [
+        { "path": "wiki/index.md", "type": "file", "format": "markdown" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["wiki_seed_failed"],
+      "non_blocking_errors": ["sparse_wiki"]
+    },
+    {
+      "stage_id": "stage_10_report",
+      "name": "建库报告 + 四件套",
+      "requires": [
+        { "path": "wiki/index.md", "type": "file", "format": "markdown" },
+        { "path": "review/correction_rules.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "evals/baseline_metrics.json", "type": "file", "format": "json" }
+      ],
+      "produces": [
+        { "path": "reports/build_report.md", "type": "file", "format": "markdown" },
+        { "path": "reports/quality_report.md", "type": "file", "format": "markdown" },
+        { "path": "reports/cost_report.md", "type": "file", "format": "markdown" },
+        { "path": "review/taxonomy_accuracy.json", "type": "file", "format": "json" },
+        { "path": "evals/golden_questions.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "metadata/industry_glossary.jsonl", "type": "file", "format": "jsonl" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["report_generation_failed"],
+      "non_blocking_errors": ["report_warning"]
+    },
+    {
+      "stage_id": "stage_11_handoff",
+      "name": "handoff_summary",
+      "requires": [
+        { "path": "reports/build_report.md", "type": "file", "format": "markdown" }
+      ],
+      "produces": [
+        { "path": "handoff/stage_11_handoff.md", "type": "file", "format": "markdown" }
+      ],
+      "verification_tool": "verify_stage_outputs.py",
+      "blocking_errors": ["handoff_missing"],
+      "non_blocking_errors": ["handoff_incomplete"]
+    }
+  ]
+}

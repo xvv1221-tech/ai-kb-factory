@@ -1,0 +1,28 @@
+{
+  "workspace_id": "template",
+  "project_name": "template",
+  "created_at": "1970-01-01T00:00:00Z",
+  "agent_runtime": "hermes",
+  "agent_profile_id": "kb_engineer",
+  "agent_version": "v0.5a-rc1",
+  "skill_pack_version": "v0.5a-rc1",
+  "tool_versions": {
+    "workspace_init.py": "0.1.0",
+    "verify_stage_outputs.py": "0.1.0",
+    "scan_files.py": "0.1.0",
+    "estimate_cost.py": "0.1.0",
+    "sensitive_content_scan.py": "0.1.0",
+    "parse_documents.py": "0.1.0",
+    "govern_documents.py": "0.1.0",
+    "detect_duplicates.py": "0.1.0",
+    "build_contextual_chunks.py": "0.1.0",
+    "build_vector_index.py": "0.1.0",
+    "search_baseline.py": "0.1.0",
+    "generate_wiki_seed.py": "0.1.0",
+    "generate_build_report.py": "0.1.0"
+  },
+  "source_path": "",
+  "source_path_exists": false,
+  "file_count": 0,
+  "status": "template"
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/file_inventory.schema.json",
+  "title": "File Inventory",
+  "type": "object",
+  "required": ["files"],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "generated_at": { "type": "string" },
+    "source_path": { "type": "string" },
+    "files_total": { "type": "integer", "minimum": 0 },
+    "files_supported": { "type": "integer", "minimum": 0 },
+    "files_unsupported": { "type": "integer", "minimum": 0 },
+    "files_by_type": { "type": "object" },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file_id", "source_path", "relative_path", "file_name", "extension", "file_size", "modified_at", "sha256", "status", "warnings"],
+        "properties": {
+          "file_id": { "type": "string" },
+          "source_path": { "type": "string" },
+          "relative_path": { "type": "string" },
+          "file_name": { "type": "string" },
+          "extension": { "type": "string" },
+          "file_size": { "type": "integer", "minimum": 0 },
+          "size": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string" },
+          "modified_at": { "type": "string" },
+          "mtime": { "type": "string" },
+          "status": { "type": "string", "enum": ["supported", "unsupported"] },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

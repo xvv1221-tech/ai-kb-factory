@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/stage_contract.schema.json",
+  "title": "Stage Contract Bundle",
+  "type": "object",
+  "required": ["version", "stages"],
+  "properties": {
+    "version": { "type": "string" },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage_id", "name", "requires", "produces", "verification_tool"],
+        "properties": {
+          "stage_id": { "type": "string" },
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "requires": { "$ref": "#/$defs/entries" },
+          "produces": { "$ref": "#/$defs/entries" },
+          "verification_tool": { "type": "string" },
+          "blocking_errors": { "type": "array", "items": { "type": "string" } },
+          "non_blocking_errors": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "$defs": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+              "path": { "type": "string" },
+              "type": { "type": "string", "enum": ["file", "directory"] },
+              "format": { "type": "string", "enum": ["json", "jsonl", "markdown", "text"] },
+              "required_fields": { "type": "array", "items": { "type": "string" } },
+              "optional": { "type": "boolean" }
+            },
+            "additionalProperties": true
+          }
+        ]
+      }
+    }
+  }
+}

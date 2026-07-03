@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/chunks.schema.json",
+  "title": "Knowledge Chunk",
+  "type": "object",
+  "required": ["chunk_id", "source_ref", "text"],
+  "properties": {
+    "chunk_id": { "type": "string" },
+    "source_ref": { "type": "string" },
+    "text": { "type": "string" },
+    "metadata": { "type": "object" }
+  },
+  "additionalProperties": true
+}

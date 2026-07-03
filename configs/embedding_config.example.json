@@ -1,0 +1,20 @@
+{
+  "providers": {
+    "fake": {
+      "type": "fake",
+      "model": "fake-embedding"
+    },
+    "openai_compatible": {
+      "type": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "text-embedding-3-small"
+    }
+  },
+  "defaults": {
+    "provider": "fake",
+    "model": "fake-embedding",
+    "dimensions": null,
+    "batch_size": 32
+  }
+}

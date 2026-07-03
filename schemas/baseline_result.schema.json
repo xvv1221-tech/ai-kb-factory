@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/baseline_result.schema.json",
+  "title": "Baseline Smoke Result",
+  "type": "object",
+  "required": ["query", "baseline_type", "results"],
+  "properties": {
+    "query": { "type": "string" },
+    "baseline_type": { "type": "string" },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_file", "page_no", "score", "content_snippet"],
+        "properties": {
+          "source_file": { "type": ["string", "null"] },
+          "page_no": {},
+          "score": { "type": "number" },
+          "content_snippet": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

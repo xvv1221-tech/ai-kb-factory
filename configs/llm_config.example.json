@@ -1,0 +1,29 @@
+{
+  "providers": {
+    "fake": {
+      "type": "fake",
+      "model": "fake-kb-governor"
+    },
+    "openai_compatible": {
+      "type": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-4o-mini"
+    }
+  },
+  "defaults": {
+    "provider": "fake",
+    "model": "fake-kb-governor",
+    "temperature": 0,
+    "timeout_seconds": 60,
+    "max_retries": 2,
+    "max_calls_per_run": 200,
+    "max_tokens_per_run": 1000000,
+    "prompt_version": "v0.5a-governance",
+    "cache_enabled": true
+  },
+  "safety": {
+    "require_sensitive_scan": true,
+    "allow_direct_llm_calls": false
+  }
+}

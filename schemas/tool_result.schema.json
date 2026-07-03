@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/tool_result.schema.json",
+  "title": "Tool Result",
+  "type": "object",
+  "required": [
+    "tool_name",
+    "tool_version",
+    "run_id",
+    "stage_id",
+    "status",
+    "started_at",
+    "ended_at",
+    "duration_seconds",
+    "input_paths",
+    "output_paths",
+    "metrics",
+    "warnings",
+    "errors",
+    "error_code"
+  ],
+  "properties": {
+    "tool_name": { "type": "string", "minLength": 1 },
+    "tool_version": { "type": "string", "minLength": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "stage_id": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["success", "success_with_warnings", "failed", "blocked", "skipped"]
+    },
+    "started_at": { "type": "string" },
+    "ended_at": { "type": "string" },
+    "duration_seconds": { "type": "number", "minimum": 0 },
+    "input_paths": { "type": "array", "items": { "type": "string" } },
+    "output_paths": { "type": "array", "items": { "type": "string" } },
+    "metrics": { "type": "object" },
+    "warnings": { "type": "array" },
+    "errors": { "type": "array" },
+    "error_code": { "type": ["string", "null"] }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "enum": ["failed", "blocked"] } },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": { "error_code": { "type": "string", "minLength": 1 } }
+      }
+    }
+  ],
+  "additionalProperties": true
+}

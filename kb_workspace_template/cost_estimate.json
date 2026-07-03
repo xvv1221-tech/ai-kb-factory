@@ -1,0 +1,11 @@
+{
+  "summary": {
+    "files_total": 0,
+    "files_supported": 0,
+    "total_size_bytes": 0,
+    "estimated_pages": 0,
+    "estimated_tokens": 0,
+    "estimated_llm_calls": 0
+  },
+  "cost_tiers_usd": {}
+}

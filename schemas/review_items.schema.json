@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/review_items.schema.json",
+  "title": "Review Item",
+  "type": "object",
+  "required": ["review_id", "source_ref", "reason", "status"],
+  "properties": {
+    "review_id": { "type": "string" },
+    "source_ref": { "type": "string" },
+    "reason": { "type": "string" },
+    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "blocked"] },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+  },
+  "additionalProperties": true
+}

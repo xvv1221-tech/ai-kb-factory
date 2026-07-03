@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/cost_estimate.schema.json",
+  "title": "Cost Estimate",
+  "type": "object",
+  "required": ["summary", "cost_tiers_usd"],
+  "properties": {
+    "summary": {
+      "type": "object",
+      "required": ["files_total", "files_supported", "total_size_bytes", "estimated_pages", "estimated_tokens", "estimated_llm_calls"],
+      "properties": {
+        "files_total": { "type": "integer", "minimum": 0 },
+        "files_supported": { "type": "integer", "minimum": 0 },
+        "total_size_bytes": { "type": "integer", "minimum": 0 },
+        "estimated_pages": { "type": "integer", "minimum": 0 },
+        "estimated_tokens": { "type": "integer", "minimum": 0 },
+        "estimated_llm_calls": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "cost_tiers_usd": { "type": "object" },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": true
+}

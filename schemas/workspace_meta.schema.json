@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-kb-factory.local/schemas/workspace_meta.schema.json",
+  "title": "Workspace Metadata",
+  "type": "object",
+  "required": [
+    "workspace_id",
+    "project_name",
+    "created_at",
+    "agent_profile_id",
+    "source_path",
+    "status",
+    "tool_versions"
+  ],
+  "properties": {
+    "workspace_id": { "type": "string" },
+    "project_name": { "type": "string" },
+    "created_at": { "type": "string" },
+    "agent_runtime": { "type": "string" },
+    "agent_profile_id": { "type": "string" },
+    "agent_version": { "type": "string" },
+    "skill_pack_version": { "type": "string" },
+    "tool_versions": { "type": "object" },
+    "source_path": { "type": "string" },
+    "source_path_exists": { "type": "boolean" },
+    "file_count": { "type": "integer", "minimum": 0 },
+    "status": { "type": "string" }
+  },
+  "additionalProperties": true
+}

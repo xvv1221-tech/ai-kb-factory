@@ -1,0 +1,9 @@
+version: "0.1.0"
+domain: "manufacturing"
+categories:
+  - "产品资料"
+  - "工艺资料"
+  - "质量问题"
+  - "项目资料"
+  - "客户资料"
+  - "标准规范"

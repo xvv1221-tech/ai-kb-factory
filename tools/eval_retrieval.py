@@ -39,6 +39,7 @@ def main() -> int:
     parser.add_argument("--rejection-questions", required=True, help="Rejection questions JSONL path.")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--retriever", choices=RETRIEVERS, default="vector")
+    parser.add_argument("--output-prefix", default=None, help="Optional eval output prefix, e.g. expanded.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -46,8 +47,9 @@ def main() -> int:
     workspace = resolve_workspace(args.workspace)
     questions_path = resolve_path(args.questions)
     rejection_path = resolve_path(args.rejection_questions)
-    results_path, metrics_path, report_path = eval_output_paths(workspace, args.retriever)
-    comparison_path = workspace_join(workspace, "evals/hybrid_comparison_report.md")
+    output_prefix = args.output_prefix or infer_output_prefix(questions_path, rejection_path)
+    results_path, metrics_path, report_path = eval_output_paths(workspace, args.retriever, output_prefix)
+    comparison_path = comparison_report_path(workspace, output_prefix)
 
     try:
         bundle = run_eval(
@@ -86,9 +88,9 @@ def main() -> int:
         write_json(metrics_path, bundle["metrics"])
         report_path.write_text(render_report(bundle), encoding="utf-8")
         output_paths = [str(results_path), str(metrics_path), str(report_path)]
-        if args.retriever == "vector":
+        if args.retriever == "vector" and not output_prefix:
             write_legacy_vector_outputs(workspace, bundle)
-        comparison_report = render_comparison_report(workspace)
+        comparison_report = render_comparison_report(workspace, output_prefix=output_prefix)
         if comparison_report:
             comparison_path.write_text(comparison_report, encoding="utf-8")
             output_paths.append(str(comparison_path))
@@ -386,6 +388,7 @@ def compute_metrics(
     false_positive_count = sum(1 for item in rejection_results if item.get("false_positive"))
     no_answer_count = sum(1 for item in rejection_results if item.get("no_answer_candidate"))
     question_types = Counter(str(item.get("question_type") or "unknown") for item in questions)
+    difficulties = Counter(str(item.get("difficulty") or "unknown") for item in questions)
     failure_reasons = Counter(str(item.get("failure_reason") or "passed") for item in golden_results)
     return {
         "schema_version": "0.1.0",
@@ -395,6 +398,7 @@ def compute_metrics(
         "golden_question_count": len(golden_results),
         "rejection_question_count": len(rejection_results),
         "question_type_distribution": dict(question_types),
+        "difficulty_distribution": dict(difficulties),
         "recall_at_5": round(sum(1 for item in must_retrieve if item.get("hit_at_5")) / denominator, 4),
         "mrr": round(sum(reciprocal_ranks) / denominator, 4),
         "hit_at_1": round(sum(1 for item in must_retrieve if item.get("hit_at_1")) / denominator, 4),
@@ -405,6 +409,8 @@ def compute_metrics(
         "expected_term_hit_rate": round(sum(term_rates) / len(term_rates), 4) if term_rates else None,
         "rejection_false_positive_rate": round(false_positive_count / len(rejection_results), 4) if rejection_results else None,
         "no_answer_candidate_rate": round(no_answer_count / len(rejection_results), 4) if rejection_results else None,
+        "metrics_by_question_type": grouped_retrieval_metrics(golden_results, group_field="question_type"),
+        "metrics_by_difficulty": grouped_retrieval_metrics(golden_results, group_field="difficulty"),
         "failure_reason_distribution": dict(failure_reasons),
         "embedding_mode": manifest.get("embedding_mode"),
         "embedding_provider": manifest.get("provider"),
@@ -412,6 +418,35 @@ def compute_metrics(
         "embedding_dimension": manifest.get("dimension"),
         "fallback_used": manifest.get("fallback_used"),
         **query_embedding_info,
+    }
+
+
+def grouped_retrieval_metrics(golden_results: list[dict[str, Any]], *, group_field: str) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in golden_results:
+        grouped.setdefault(str(item.get(group_field) or "unknown"), []).append(item)
+    return {group: summarize_golden_group(items) for group, items in sorted(grouped.items())}
+
+
+def summarize_golden_group(items: list[dict[str, Any]]) -> dict[str, Any]:
+    must_retrieve = [item for item in items if item.get("must_retrieve")]
+    denominator = len(must_retrieve) or 1
+    reciprocal_ranks = [(1 / item["first_relevant_rank"]) if item.get("first_relevant_rank") else 0.0 for item in must_retrieve]
+    term_rates = [
+        float(item["expected_term_hit_rate"])
+        for item in items
+        if item.get("expected_term_hit_rate") is not None
+    ]
+    source_questions = [item for item in items if item.get("expected_source_files")]
+    return {
+        "question_count": len(items),
+        "recall_at_5": round(sum(1 for item in must_retrieve if item.get("hit_at_5")) / denominator, 4),
+        "mrr": round(sum(reciprocal_ranks) / denominator, 4),
+        "hit_at_1": round(sum(1 for item in must_retrieve if item.get("hit_at_1")) / denominator, 4),
+        "hit_at_3": round(sum(1 for item in must_retrieve if item.get("hit_at_3")) / denominator, 4),
+        "hit_at_5": round(sum(1 for item in must_retrieve if item.get("hit_at_5")) / denominator, 4),
+        "source_file_hit_rate": round(sum(1 for item in source_questions if item.get("source_file_hit")) / len(source_questions), 4) if source_questions else None,
+        "expected_term_hit_rate": round(sum(term_rates) / len(term_rates), 4) if term_rates else None,
     }
 
 
@@ -442,6 +477,15 @@ def render_report(bundle: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "## 2.1 Difficulty 分布",
+            "",
+        ]
+    )
+    for difficulty, count in sorted(metrics.get("difficulty_distribution", {}).items()):
+        lines.append(f"- {difficulty}: {count}")
+    lines.extend(
+        [
+            "",
             "## 3. 核心指标",
             "",
             f"- Recall@5: {metrics['recall_at_5']}",
@@ -454,6 +498,14 @@ def render_report(bundle: dict[str, Any]) -> str:
             f"- Expected term hit rate: {metrics['expected_term_hit_rate']}",
             f"- Rejection false positive rate: {metrics['rejection_false_positive_rate']}",
             f"- No-answer candidate rate: {metrics['no_answer_candidate_rate']}",
+            "",
+            "## 3.1 Metrics By Question Type",
+            "",
+            *format_group_metrics(metrics.get("metrics_by_question_type", {})),
+            "",
+            "## 3.2 Metrics By Difficulty",
+            "",
+            *format_group_metrics(metrics.get("metrics_by_difficulty", {})),
             "",
             "## 4. Top Failed Questions",
             "",
@@ -496,12 +548,26 @@ def render_report(bundle: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def eval_output_paths(workspace: Path, retriever: str) -> tuple[Path, Path, Path]:
+def eval_output_paths(workspace: Path, retriever: str, output_prefix: str | None = None) -> tuple[Path, Path, Path]:
+    prefix = f"{output_prefix}_" if output_prefix else ""
     return (
-        workspace_join(workspace, f"evals/{retriever}_eval_results.jsonl"),
-        workspace_join(workspace, f"evals/{retriever}_eval_metrics.json"),
-        workspace_join(workspace, f"evals/{retriever}_eval_report.md"),
+        workspace_join(workspace, f"evals/{prefix}{retriever}_eval_results.jsonl"),
+        workspace_join(workspace, f"evals/{prefix}{retriever}_eval_metrics.json"),
+        workspace_join(workspace, f"evals/{prefix}{retriever}_eval_report.md"),
     )
+
+
+def infer_output_prefix(questions_path: Path, rejection_path: Path) -> str | None:
+    stems = {questions_path.stem, rejection_path.stem}
+    if any(stem.startswith("expanded_") for stem in stems):
+        return "expanded"
+    return None
+
+
+def comparison_report_path(workspace: Path, output_prefix: str | None = None) -> Path:
+    if output_prefix:
+        return workspace_join(workspace, f"evals/{output_prefix}_retrieval_comparison_report.md")
+    return workspace_join(workspace, "evals/hybrid_comparison_report.md")
 
 
 def retriever_index_path(workspace: Path, retriever: str) -> Path:
@@ -518,13 +584,13 @@ def write_legacy_vector_outputs(workspace: Path, bundle: dict[str, Any]) -> None
     workspace_join(workspace, "evals/retrieval_eval_report.md").write_text(render_report(bundle), encoding="utf-8")
 
 
-def render_comparison_report(workspace: Path) -> str:
+def render_comparison_report(workspace: Path, *, output_prefix: str | None = None) -> str:
     metrics_by_retriever = {
-        retriever: read_json(workspace_join(workspace, f"evals/{retriever}_eval_metrics.json"), default=None)
+        retriever: read_json(eval_output_paths(workspace, retriever, output_prefix)[1], default=None)
         for retriever in RETRIEVERS
     }
     results_by_retriever = {
-        retriever: read_jsonl(workspace_join(workspace, f"evals/{retriever}_eval_results.jsonl"))
+        retriever: read_jsonl(eval_output_paths(workspace, retriever, output_prefix)[0])
         for retriever in RETRIEVERS
     }
     if not any(metrics_by_retriever.values()):
@@ -540,19 +606,31 @@ def render_comparison_report(workspace: Path) -> str:
         f"- Rejection questions: {reference.get('rejection_question_count', 'not_run')}",
         f"- Top K: {reference.get('top_k', 'not_run')}",
         "",
-        "## 2. Vector-only Metrics",
+        "## 2. Overall Metrics",
+        "",
+        *format_overall_metrics_table(metrics_by_retriever),
+        "",
+        "## 3. Metrics By Question Type",
+        "",
+        *format_comparison_group_metrics(metrics_by_retriever, "metrics_by_question_type"),
+        "",
+        "## 4. Metrics By Difficulty",
+        "",
+        *format_comparison_group_metrics(metrics_by_retriever, "metrics_by_difficulty"),
+        "",
+        "## 5. Vector-only Metrics",
         "",
         *format_metrics_block(metrics_by_retriever.get("vector")),
         "",
-        "## 3. FTS-only Metrics",
+        "## 6. FTS-only Metrics",
         "",
         *format_metrics_block(metrics_by_retriever.get("fts")),
         "",
-        "## 4. Hybrid RRF Metrics",
+        "## 7. Hybrid RRF Metrics",
         "",
         *format_metrics_block(metrics_by_retriever.get("hybrid")),
         "",
-        "## 5. Which Retriever Wins By Question Type",
+        "## 8. Which Retriever Wins By Question Type",
         "",
     ]
     winners = question_type_winners(results_by_retriever)
@@ -562,15 +640,25 @@ def render_comparison_report(workspace: Path) -> str:
         lines.append(f"- {qtype}: {winner}")
 
     comparisons = compare_question_ranks(results_by_retriever)
-    lines.extend(["", "## 6. Cases Where FTS Beats Vector", ""])
+    lines.extend(["", "## 9. Vector Wins", ""])
+    lines.extend(format_case_block(comparisons["vector_wins"]))
+    lines.extend(["", "## 10. FTS Wins", ""])
+    lines.extend(format_case_block(comparisons["fts_wins"]))
+    lines.extend(["", "## 11. Hybrid Wins", ""])
+    lines.extend(format_case_block(comparisons["hybrid_wins"]))
+    lines.extend(["", "## 12. Cases Where FTS Beats Vector", ""])
     lines.extend(format_case_block(comparisons["fts_beats_vector"]))
-    lines.extend(["", "## 7. Cases Where Vector Beats FTS", ""])
+    lines.extend(["", "## 13. Cases Where Vector Beats FTS", ""])
     lines.extend(format_case_block(comparisons["vector_beats_fts"]))
-    lines.extend(["", "## 8. Cases Where Hybrid Improves", ""])
+    lines.extend(["", "## 14. Cases Where Hybrid Improves", ""])
     lines.extend(format_case_block(comparisons["hybrid_improves"]))
-    lines.extend(["", "## 9. Cases Where Hybrid Hurts", ""])
+    lines.extend(["", "## 15. Hybrid Hurts Cases", ""])
     lines.extend(format_case_block(comparisons["hybrid_hurts"]))
-    lines.extend(["", "## 10. Recommendation", ""])
+    lines.extend(["", "## 16. FTS-only Overfitting Exact Lookup Cases", ""])
+    lines.extend(format_case_block(comparisons["fts_exact_lookup_cases"]))
+    lines.extend(["", "## 17. Vector Semantic Wins Cases", ""])
+    lines.extend(format_case_block(comparisons["vector_semantic_wins"]))
+    lines.extend(["", "## 18. Recommendation For Default Retrieval Policy", ""])
     lines.extend(format_retriever_recommendation(metrics_by_retriever))
     lines.append("")
     return "\n".join(lines)
@@ -590,6 +678,61 @@ def format_metrics_block(metrics: dict[str, Any] | None) -> list[str]:
         "rejection_false_positive_rate",
     ]
     return [f"- {key}: {metrics.get(key)}" for key in keys]
+
+
+def format_group_metrics(grouped: dict[str, dict[str, Any]]) -> list[str]:
+    if not grouped:
+        return ["- Not available."]
+    return [
+        "- {group}: count={question_count}, Recall@5={recall_at_5}, MRR={mrr}, Hit@1={hit_at_1}, Hit@3={hit_at_3}, Hit@5={hit_at_5}".format(
+            group=group,
+            **metrics,
+        )
+        for group, metrics in sorted(grouped.items())
+    ]
+
+
+def format_overall_metrics_table(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
+    lines = ["| Retriever | Recall@5 | MRR | Hit@1 | Hit@3 | Hit@5 | Source Hit | Term Hit | Rejection FP |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for retriever in RETRIEVERS:
+        metrics = metrics_by_retriever.get(retriever)
+        if not metrics:
+            lines.append(f"| {retriever} | not_run | not_run | not_run | not_run | not_run | not_run | not_run | not_run |")
+            continue
+        lines.append(
+            f"| {retriever} | {metrics.get('recall_at_5')} | {metrics.get('mrr')} | {metrics.get('hit_at_1')} | {metrics.get('hit_at_3')} | {metrics.get('hit_at_5')} | {metrics.get('source_file_hit_rate')} | {metrics.get('expected_term_hit_rate')} | {metrics.get('rejection_false_positive_rate')} |"
+        )
+    return lines
+
+
+def format_comparison_group_metrics(metrics_by_retriever: dict[str, dict[str, Any] | None], group_key: str) -> list[str]:
+    group_names = sorted(
+        {
+            group
+            for metrics in metrics_by_retriever.values()
+            if metrics
+            for group in (metrics.get(group_key) or {})
+        }
+    )
+    if not group_names:
+        return ["- Not available."]
+    lines = [
+        "| Group | Vector MRR | FTS MRR | Hybrid MRR | Winner |",
+        "| --- | ---: | ---: | ---: | --- |",
+    ]
+    for group in group_names:
+        values = {}
+        for retriever in RETRIEVERS:
+            metrics = metrics_by_retriever.get(retriever) or {}
+            values[retriever] = ((metrics.get(group_key) or {}).get(group) or {}).get("mrr")
+        numeric = {retriever: value for retriever, value in values.items() if isinstance(value, (int, float))}
+        if numeric:
+            best = max(numeric.values())
+            winners = "/".join(sorted(retriever for retriever, value in numeric.items() if round(value, 8) == round(best, 8)))
+        else:
+            winners = "not_run"
+        lines.append(f"| {group} | {values.get('vector')} | {values.get('fts')} | {values.get('hybrid')} | {winners} |")
+    return lines
 
 
 def question_type_winners(results_by_retriever: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
@@ -627,6 +770,11 @@ def compare_question_ranks(results_by_retriever: dict[str, list[dict[str, Any]]]
         "vector_beats_fts": [],
         "hybrid_improves": [],
         "hybrid_hurts": [],
+        "vector_wins": [],
+        "fts_wins": [],
+        "hybrid_wins": [],
+        "fts_exact_lookup_cases": [],
+        "vector_semantic_wins": [],
     }
     for question_id in sorted(question_ids):
         vector = by_retriever.get("vector", {}).get(question_id)
@@ -639,10 +787,22 @@ def compare_question_ranks(results_by_retriever: dict[str, list[dict[str, Any]]]
         }
         qtype = next((item.get("question_type") for item in (vector, fts, hybrid) if item), "unknown")
         case = {"question_id": question_id, "question_type": qtype, **ranks}
+        best_rank = min(ranks.values())
+        best_retrievers = [retriever for retriever, rank in ranks.items() if rank == best_rank]
+        if "vector" in best_retrievers:
+            output["vector_wins"].append(case)
+        if "fts" in best_retrievers:
+            output["fts_wins"].append(case)
+        if "hybrid" in best_retrievers:
+            output["hybrid_wins"].append(case)
         if vector and fts and ranks["fts"] < ranks["vector"]:
             output["fts_beats_vector"].append(case)
+            if qtype == "exact_lookup":
+                output["fts_exact_lookup_cases"].append(case)
         if vector and fts and ranks["vector"] < ranks["fts"]:
             output["vector_beats_fts"].append(case)
+            if qtype == "semantic_lookup":
+                output["vector_semantic_wins"].append(case)
         if hybrid and (vector or fts) and ranks["hybrid"] < min(ranks["vector"], ranks["fts"]):
             output["hybrid_improves"].append(case)
         if hybrid and (vector or fts) and ranks["hybrid"] > min(ranks["vector"], ranks["fts"]):
@@ -678,7 +838,7 @@ def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, An
             "- keep vector-only: yes until all comparison runs complete.",
             "- add FTS: yes, but run all metrics before defaulting it.",
             "- enable hybrid by default: no, comparison is incomplete.",
-            "- use query-type routing later: yes, after expanded eval.",
+            "- use query-type routing later: yes, after an expanded eval baseline exists.",
         ]
     hybrid_not_worse_than_vector = (
         float(hybrid.get("recall_at_5") or 0) >= float(vector.get("recall_at_5") or 0)
@@ -694,7 +854,11 @@ def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, An
         f"- keep vector-only: {'no as sole default' if hybrid_not_worse_than_vector else 'yes as fallback/default'}",
         "- add FTS: yes, it provides a lexical baseline and comparison surface.",
         f"- enable hybrid by default: {'yes for smoke-stage retrieval' if hybrid_not_worse_than_vector and hybrid_not_worse_than_fts else 'not yet; keep behind a flag while FTS-only wins this small eval'}",
-        "- use query-type routing later: yes, after the eval set is expanded.",
+        "- use query-type routing later: yes, implement deterministic query-type routing next using this expanded eval as the baseline.",
+        "- default policy candidate: exact_lookup / standard_id / file_name / API_name -> FTS-first.",
+        "- default policy candidate: semantic_lookup / broad concept -> Vector-first.",
+        "- default policy candidate: cross_doc_summary / comparison / mixed query -> Hybrid RRF.",
+        "- default policy candidate: no-answer / rejection -> refusal candidate check.",
     ]
 
 

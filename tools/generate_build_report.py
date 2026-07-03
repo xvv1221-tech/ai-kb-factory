@@ -122,7 +122,9 @@ def collect(workspace: Path) -> dict[str, Any]:
     category_counter = Counter(item.get("category", "unknown") for item in metadata)
     pending_review = [item for item in review_items if item.get("status") in {None, "pending"}]
     blocked_review = [item for item in review_items if item.get("status") == "blocked"]
-    blocked_sensitive = [item for item in prescan_hits + text_hits if item.get("severity") == "blocked" or item.get("action") == "block"]
+    sensitive_hits = prescan_hits + text_hits
+    sensitive_buckets = bucket_sensitive_hits(sensitive_hits)
+    blocked_sensitive = sensitive_buckets["true_secret_like_hits"]
     warnings = []
     if blocked_sensitive:
         warnings.append(f"{len(blocked_sensitive)} blocked sensitive hits exist")
@@ -137,7 +139,10 @@ def collect(workspace: Path) -> dict[str, Any]:
         "review_items": review_items,
         "vision_review_items": vision_review_items,
         "duplicates": duplicates,
-        "sensitive_hits": prescan_hits + text_hits,
+        "sensitive_hits": sensitive_hits,
+        "true_secret_like_hits": sensitive_buckets["true_secret_like_hits"],
+        "business_sensitive_hits": sensitive_buckets["business_sensitive_hits"],
+        "low_risk_keyword_hits": sensitive_buckets["low_risk_keyword_hits"],
         "baseline": baseline,
         "baseline_metrics": baseline_metrics,
         "chunks": chunks,
@@ -168,7 +173,10 @@ def collect(workspace: Path) -> dict[str, Any]:
             "parsed_files": parsed_count,
             "metadata_records": len(metadata),
             "duplicate_records": len(duplicates),
-            "sensitive_hits": len(prescan_hits) + len(text_hits),
+            "sensitive_hits": len(sensitive_hits),
+            "true_secret_like_hits": len(sensitive_buckets["true_secret_like_hits"]),
+            "business_sensitive_hits": len(sensitive_buckets["business_sensitive_hits"]),
+            "low_risk_keyword_hits": len(sensitive_buckets["low_risk_keyword_hits"]),
             "pending_review_items": len(pending_review),
             "blocked_review_items": len(blocked_review),
             "vision_review_items": len(vision_review_items),
@@ -262,6 +270,9 @@ def render_build_report(bundle: dict[str, Any]) -> str:
             "## 敏感风险",
             "",
             f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
+            f"- True secret-like hits: {len(bundle['true_secret_like_hits'])}",
+            f"- Business sensitive hits: {len(bundle['business_sensitive_hits'])}",
+            f"- Low-risk keyword hits: {len(bundle['low_risk_keyword_hits'])}",
             f"- Blocked sensitive hits: {len(bundle['blocked_sensitive'])}",
             f"- Requires vision review: {bundle['requires_vision_count']}",
             "",
@@ -356,6 +367,9 @@ def render_quality_report(bundle: dict[str, Any]) -> str:
         "## 敏感风险",
         "",
         f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
+        f"- True secret-like hits: {len(bundle['true_secret_like_hits'])}",
+        f"- Business sensitive hits: {len(bundle['business_sensitive_hits'])}",
+        f"- Low-risk keyword hits: {len(bundle['low_risk_keyword_hits'])}",
         f"- Blocked sensitive hits: {len(bundle['blocked_sensitive'])}",
         f"- Requires vision review: {bundle['requires_vision_count']}",
         "",
@@ -382,6 +396,7 @@ def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
     tool_runs = bundle["tool_runs"]
     structures = bundle["structures"]
     facts = bundle["facts"]
+    fact_type_counter = Counter(item.get("fact_type", "unknown") for item in facts)
     governed = [item for item in metadata if item.get("governance_status") == "governed"]
     skipped_sensitive = [item for item in metadata if item.get("governance_status") == "skipped_sensitive"]
     llm_failed = [item for item in metadata if item.get("governance_status") == "llm_failed"]
@@ -422,6 +437,10 @@ def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
         f"- pending review 数量: {len(bundle['pending_review'])}",
         f"- 分类分布: `{json.dumps(dict(bundle['category_counter']), ensure_ascii=False)}`",
         f"- Governance modes: `{json.dumps(dict(governance_modes), ensure_ascii=False)}`",
+        f"- true_secret_like_hits: {len(bundle['true_secret_like_hits'])}",
+        f"- business_sensitive_hits: {len(bundle['business_sensitive_hits'])}",
+        f"- low_risk_keyword_hits: {len(bundle['low_risk_keyword_hits'])}",
+        f"- extracted_facts 类型分布: `{json.dumps(dict(fact_type_counter), ensure_ascii=False)}`",
         "",
         "## 脱敏样例",
         "",
@@ -435,7 +454,7 @@ def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
         *sample_lines([", ".join(str(entity) for entity in item.get("entities", [])[:5]) for item in governed], max_items=3),
         "",
         "### Extracted facts 样例",
-        *sample_lines([item.get("statement", "") for item in facts], max_items=3),
+        *sample_lines([item.get("fact") or item.get("statement", "") for item in facts], max_items=3),
         "",
         "## API 与成本",
         "",
@@ -471,6 +490,25 @@ def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
 def sample_lines(values: list[Any], *, max_items: int) -> list[str]:
     samples = [redact_sensitive_text(str(value), max_chars=180) for value in values if str(value).strip()]
     return [f"- {sample}" for sample in samples[:max_items]] or ["- None"]
+
+
+def bucket_sensitive_hits(hits: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    buckets = {
+        "true_secret_like_hits": [],
+        "business_sensitive_hits": [],
+        "low_risk_keyword_hits": [],
+    }
+    for hit in hits:
+        group = str(hit.get("rule_group", ""))
+        severity = str(hit.get("severity", ""))
+        action = str(hit.get("action", ""))
+        if group == "true_secret" or severity == "blocked" or action == "block":
+            buckets["true_secret_like_hits"].append(hit)
+        elif group == "low_risk_keyword" or severity == "low" or action == "record":
+            buckets["low_risk_keyword_hits"].append(hit)
+        else:
+            buckets["business_sensitive_hits"].append(hit)
+    return buckets
 
 
 def stage_verification_summary(tool_runs: list[dict[str, Any]]) -> dict[str, str]:

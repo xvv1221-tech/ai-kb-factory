@@ -92,7 +92,7 @@
       ],
       "produces": [
         { "path": "metadata/file_metadata.jsonl", "type": "file", "format": "jsonl", "required_fields": ["file_id", "source_file", "category_level1", "category_level2", "confidence", "evidence", "governance_status"] },
-        { "path": "metadata/extracted_facts.jsonl", "type": "file", "format": "jsonl" },
+        { "path": "metadata/extracted_facts.jsonl", "type": "file", "format": "jsonl", "required_fields": ["fact_id", "file_id", "source_file", "fact_type", "subject", "fact", "evidence", "confidence", "not_problem_solution"] },
         { "path": "metadata/relations.jsonl", "type": "file", "format": "jsonl" },
         { "path": "metadata/industry_glossary.jsonl", "type": "file", "format": "jsonl" }
       ],

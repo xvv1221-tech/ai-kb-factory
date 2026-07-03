@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Extracted fact record",
+  "type": "object",
+  "required": [
+    "fact_id",
+    "file_id",
+    "source_file",
+    "fact_type",
+    "subject",
+    "fact",
+    "evidence",
+    "confidence",
+    "not_problem_solution"
+  ],
+  "properties": {
+    "fact_id": { "type": "string", "minLength": 1 },
+    "file_id": { "type": "string", "minLength": 1 },
+    "source_file": { "type": "string" },
+    "source_ref": { "type": "string" },
+    "fact_type": {
+      "type": "string",
+      "enum": [
+        "problem_solution",
+        "capability",
+        "limitation",
+        "setup_step",
+        "usage_note",
+        "risk",
+        "summary_fact"
+      ]
+    },
+    "subject": { "type": "string" },
+    "fact": { "type": "string", "minLength": 1 },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["snippet"],
+        "properties": {
+          "page_no": {},
+          "snippet": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": true
+      }
+    },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "not_problem_solution": { "type": "boolean" },
+    "mode": { "type": "string" }
+  },
+  "additionalProperties": true
+}

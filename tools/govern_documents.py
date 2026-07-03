@@ -29,6 +29,7 @@ STAGE_ID = "stage_4_govern"
 PROMPT_VERSION = "v0.5a-governance"
 REQUIRED_LLM_FIELDS = ["category_level1", "category_level2", "summary", "tags", "entities", "confidence", "evidence"]
 HIGH_VALUE_CATEGORIES = {"质量资料", "会议纪要", "研发项目资料", "工艺资料", "质量问题", "工艺资料"}
+FACT_TYPES = {"problem_solution", "capability", "limitation", "setup_step", "usage_note", "risk", "summary_fact"}
 GOVERNANCE_LLM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": REQUIRED_LLM_FIELDS,
@@ -215,9 +216,20 @@ def govern_workspace(
                 float(governed.get("confidence", 0) or 0) < threshold or governed.get("category_level1") == "其他资料"
             )
             metadata.append(governed)
-            facts.extend(make_facts(file_id, governed))
+            fact_records = make_facts(file_id, governed)
+            facts.extend(fact_records)
             relations.extend(make_relations(file_id, governed))
             update_glossary(glossary_terms, file_id, governed)
+            if governed_has_fact_candidates(governed) and not fact_records:
+                review_items.append(
+                    review_item(
+                        file_id=file_id,
+                        source_file=governed.get("source_file"),
+                        reason="extracted fact missing evidence",
+                        status="pending",
+                        confidence=float(governed.get("confidence", 0) or 0),
+                    )
+                )
             if governed["need_human_review"]:
                 review_items.append(
                     review_item(
@@ -228,19 +240,6 @@ def govern_workspace(
                         confidence=float(governed.get("confidence", 0) or 0),
                     )
                 )
-            for item_extract in governed.get("high_value_extractions", []):
-                if isinstance(item_extract, dict):
-                    facts.append(
-                        {
-                            "fact_id": f"fact_{file_id}_hv_{len(facts)+1:04d}",
-                            "file_id": file_id,
-                            "source_ref": item_extract.get("source_ref", f"{file_id}:page:1"),
-                            "statement": item_extract.get("problem") or item_extract.get("statement") or "",
-                            "confidence": item_extract.get("confidence", 0.5),
-                            "mode": mode,
-                            "fact_type": item_extract.get("item_type", "high_value_extraction"),
-                        }
-                    )
         except Exception as exc:
             llm_failed += 1
             errors.append({"error_code": "FILE_GOVERNANCE_FAILED", "file_id": file_id, "source_file": item.get("source_path"), "message": str(exc)})
@@ -339,12 +338,14 @@ def build_sensitive_review_items(workspace: Path) -> list[dict[str, Any]]:
             file_id = str(hit.get("file_id"))
             if not file_id or file_id == "None":
                 continue
+            if hit.get("action") not in {"review", "block"} and hit.get("severity") not in {"high", "blocked"}:
+                continue
             is_blocked = hit.get("severity") == "blocked" or hit.get("action") == "block"
             items.append(
                 review_item(
                     file_id=file_id,
                     source_file=hit.get("source_file"),
-                    reason=f"sensitive:{hit.get('location', 'unknown')}:{hit.get('hit_type', hit.get('pattern_id', 'unknown'))}",
+                    reason=f"sensitive:{hit.get('location', 'unknown')}:{hit.get('rule_id', hit.get('hit_type', hit.get('pattern_id', 'unknown')))}",
                     status="blocked" if is_blocked else "pending",
                     confidence=0.0,
                 )
@@ -558,20 +559,123 @@ def skipped_record(item: dict[str, Any], status: str, reason: str) -> dict[str, 
 
 def make_facts(file_id: str, governed: dict[str, Any]) -> list[dict[str, Any]]:
     records = []
-    for index, fact in enumerate(governed.get("facts", []) if isinstance(governed.get("facts"), list) else [], start=1):
-        if not isinstance(fact, dict):
+    candidates = fact_candidates(governed)
+    for index, fact in enumerate(candidates, start=1):
+        evidence = fact_evidence(fact, governed)
+        if not evidence:
             continue
+        fact_text = fact_statement(fact)
+        if not fact_text:
+            continue
+        fact_type = classify_fact_type(fact, governed, fact_text)
+        source_ref = fact.get("source_ref") or f"{file_id}:page:{evidence[0].get('page_no', 1)}"
         records.append(
             {
                 "fact_id": f"fact_{file_id}_{index:04d}",
                 "file_id": file_id,
-                "source_ref": fact.get("source_ref", f"{file_id}:page:1"),
-                "statement": fact.get("statement", ""),
-                "confidence": fact.get("confidence", governed.get("confidence", 0)),
+                "source_file": governed.get("source_file"),
+                "source_ref": source_ref,
+                "fact_type": fact_type,
+                "subject": str(fact.get("subject") or fact.get("topic") or governed.get("category_level2") or governed.get("category_level1") or "").strip()[:120],
+                "fact": fact_text,
+                "evidence": evidence,
+                "confidence": normalize_confidence(fact.get("confidence", governed.get("confidence", 0))),
+                "not_problem_solution": fact_type != "problem_solution",
                 "mode": governed.get("governance_mode"),
             }
         )
     return records
+
+
+def governed_has_fact_candidates(governed: dict[str, Any]) -> bool:
+    return bool(fact_candidates(governed))
+
+
+def fact_candidates(governed: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for key in ("facts", "high_value_extractions"):
+        value = governed.get(key)
+        if isinstance(value, list):
+            candidates.extend(item for item in value if isinstance(item, dict))
+    return candidates
+
+
+def fact_statement(fact: dict[str, Any]) -> str:
+    explicit = fact.get("fact") or fact.get("statement") or fact.get("summary") or fact.get("description")
+    if explicit:
+        return str(explicit).strip()[:500]
+    problem = str(fact.get("problem") or fact.get("issue") or "").strip()
+    cause = str(fact.get("cause") or fact.get("root_cause") or "").strip()
+    action = str(fact.get("action") or fact.get("measure") or fact.get("solution") or fact.get("countermeasure") or "").strip()
+    parts = []
+    if problem:
+        parts.append(f"问题：{problem}")
+    if cause:
+        parts.append(f"原因：{cause}")
+    if action:
+        parts.append(f"措施：{action}")
+    return "；".join(parts)[:500]
+
+
+def fact_evidence(fact: dict[str, Any], governed: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = fact.get("evidence") or fact.get("evidences") or fact.get("source_evidence") or governed.get("evidence")
+    evidence = normalize_evidence(raw, default_page=1)
+    return evidence[:5]
+
+
+def classify_fact_type(fact: dict[str, Any], governed: dict[str, Any], fact_text: str) -> str:
+    explicit = normalize_fact_type(fact.get("fact_type") or fact.get("item_type") or fact.get("type"))
+    if explicit:
+        return explicit
+    category_text = " ".join(
+        str(value)
+        for value in [
+            governed.get("category"),
+            governed.get("category_level1"),
+            governed.get("category_level2"),
+            governed.get("source_file"),
+        ]
+        if value
+    )
+    haystack = f"{category_text}\n{fact_text}".lower()
+    if has_problem_solution_shape(fact, haystack):
+        return "problem_solution"
+    if re.search(r"风险|安全|合规|泄露|密钥|隐私", haystack):
+        return "risk"
+    if re.search(r"限制|局限|不支持|不足|缺少|无法", haystack):
+        return "limitation"
+    if re.search(r"安装|配置|部署|集成|接入|设置|步骤|命令|环境", haystack):
+        return "setup_step"
+    if re.search(r"功能|能力|支持|模块|可用于|可以|适用于|提供", haystack):
+        return "capability"
+    if re.search(r"注意|建议|用法|使用|操作|说明", haystack):
+        return "usage_note"
+    return "summary_fact"
+
+
+def normalize_fact_type(value: Any) -> str:
+    text = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "issue": "problem_solution",
+        "problem": "problem_solution",
+        "problem_solution": "problem_solution",
+        "high_value_extraction": "problem_solution",
+        "capabilities": "capability",
+        "setup": "setup_step",
+        "step": "setup_step",
+        "note": "usage_note",
+        "summary": "summary_fact",
+    }
+    normalized = aliases.get(text, text)
+    return normalized if normalized in FACT_TYPES else ""
+
+
+def has_problem_solution_shape(fact: dict[str, Any], haystack: str) -> bool:
+    if any(fact.get(key) for key in ("problem", "issue", "cause", "root_cause", "action", "measure", "solution", "countermeasure")):
+        return bool(fact.get("problem") or fact.get("issue") or re.search(r"问题|异常|故障|缺陷|不良|风险|出现", haystack)) and bool(
+            fact.get("action") or fact.get("measure") or fact.get("solution") or fact.get("countermeasure") or re.search(r"措施|解决|改进|修复|处理|增加|调整", haystack)
+        )
+    return bool(re.search(r"问题|异常|故障|缺陷|不良|出现|原因", haystack) and re.search(r"措施|解决|改进|修复|处理|增加|调整", haystack))
 
 
 def make_relations(file_id: str, governed: dict[str, Any]) -> list[dict[str, Any]]:

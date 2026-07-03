@@ -138,19 +138,40 @@ def match_patterns(
         regex = re.compile(pattern["regex"], flags=re.IGNORECASE)
         for match in regex.finditer(text):
             raw = match.group(0)
+            severity, action, severity_reason = resolve_hit_severity(pattern, text, match)
             hits.append(
                 {
                     "file_id": file_item.get("file_id"),
                     "source_file": file_item.get("source_path"),
                     "hit_type": pattern["hit_type"],
-                    "severity": pattern["severity"],
+                    "severity": severity,
                     "matched_text_masked": mask_match(raw),
                     "location": location,
-                    "action": pattern["action"],
+                    "action": action,
                     "pattern_id": pattern["id"],
+                    "rule_id": pattern["id"],
+                    "rule_group": pattern.get("rule_group", "sensitive"),
+                    "severity_reason": severity_reason,
                 }
             )
     return hits
+
+
+def resolve_hit_severity(pattern: dict[str, str], text: str, match: re.Match[str]) -> tuple[str, str, str]:
+    severity = str(pattern.get("severity", "medium"))
+    action = str(pattern.get("action", "review"))
+    reason = str(pattern.get("severity_reason", f"{pattern.get('id', 'pattern')} matched"))
+    if pattern.get("hit_type") in {"money", "cost", "price"}:
+        context_keywords = pattern.get("context_keywords", "")
+        context = text[max(0, match.start() - 80) : min(len(text), match.end() + 80)]
+        if context_keywords and re.search(context_keywords, context, flags=re.IGNORECASE):
+            severity = str(pattern.get("context_severity", "high"))
+            action = str(pattern.get("context_action", "review"))
+            reason = str(pattern.get("context_reason", "amount near business-sensitive context"))
+        else:
+            severity = "low" if severity not in {"blocked"} else severity
+            action = "record" if action == "review" else action
+    return severity, action, reason
 
 
 def load_patterns(path: Path) -> list[dict[str, str]]:
@@ -170,10 +191,16 @@ def load_patterns(path: Path) -> list[dict[str, str]]:
         normalized.append(
             {
                 "id": str(item.get("id", item.get("hit_type", "pattern"))),
+                "rule_group": str(item.get("rule_group", "sensitive")),
                 "hit_type": str(item.get("hit_type", item.get("id", "sensitive"))),
                 "regex": str(item["regex"]),
                 "severity": str(item.get("severity", "medium")),
                 "action": str(item.get("action", "review")),
+                "severity_reason": str(item.get("severity_reason", "")),
+                "context_keywords": str(item.get("context_keywords", "")),
+                "context_severity": str(item.get("context_severity", "")),
+                "context_action": str(item.get("context_action", "")),
+                "context_reason": str(item.get("context_reason", "")),
             }
         )
     return normalized or default_patterns()
@@ -205,17 +232,33 @@ def parse_simple_patterns_yaml(path: Path) -> list[dict[str, str]]:
 
 def default_patterns() -> list[dict[str, str]]:
     return [
-        {"id": "phone_cn", "hit_type": "phone", "regex": r"(?<!\d)1[3-9]\d{9}(?!\d)", "severity": "high", "action": "review"},
+        {"id": "phone_cn", "rule_group": "personal_sensitive", "hit_type": "phone", "regex": r"(?<!\d)1[3-9]\d{9}(?!\d)", "severity": "high", "action": "review", "severity_reason": "Chinese mobile number"},
         {
             "id": "cn_id",
+            "rule_group": "personal_sensitive",
             "hit_type": "id_card",
             "regex": r"(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)",
             "severity": "blocked",
             "action": "block",
+            "severity_reason": "Chinese ID card number",
         },
-        {"id": "email", "hit_type": "email", "regex": r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "severity": "medium", "action": "review"},
-        {"id": "money", "hit_type": "money", "regex": r"(?:¥|￥|RMB|CNY)?\s?\d+(?:\.\d+)?\s?(?:万元|元|万|million|M)", "severity": "medium", "action": "review"},
-        {"id": "secret_keyword", "hit_type": "keyword", "regex": r"客户机密|商业秘密|保密|合同|报价|财务|薪资", "severity": "high", "action": "review"},
+        {"id": "email", "rule_group": "personal_sensitive", "hit_type": "email", "regex": r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "severity": "medium", "action": "review", "severity_reason": "email address"},
+        {
+            "id": "money",
+            "rule_group": "financial_amount",
+            "hit_type": "money",
+            "regex": r"(?:¥|￥|RMB|CNY)?\s?\d+(?:\.\d+)?\s?(?:万元|元|万|million|M)",
+            "severity": "low",
+            "action": "record",
+            "severity_reason": "amount without business-sensitive context",
+            "context_keywords": r"合同|报价|客户|发票|付款|薪资|采购|订单",
+            "context_severity": "high",
+            "context_action": "review",
+            "context_reason": "amount near contract/quote/customer/invoice/payment/payroll/procurement/order context",
+        },
+        {"id": "cost_keyword", "rule_group": "low_risk_keyword", "hit_type": "keyword", "regex": r"成本|费用|价格|预算", "severity": "low", "action": "record", "severity_reason": "cost keyword without direct sensitive context"},
+        {"id": "secret_keyword", "rule_group": "business_sensitive", "hit_type": "keyword", "regex": r"客户机密|商业秘密|保密|薪资", "severity": "high", "action": "review", "severity_reason": "business-sensitive keyword"},
+        {"id": "api_secret", "rule_group": "true_secret", "hit_type": "api_secret", "regex": r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{12,}|sk-[A-Za-z0-9_-]{3,}|api[_-]?key\s*[:=：]\s*[A-Za-z0-9._-]{8,}|token\s*[:=：]\s*[A-Za-z0-9._-]{8,}|secret\s*[:=：]\s*[A-Za-z0-9._-]{8,}|密钥\s*[:=：]\s*[^\s]{6,}|密码\s*[:=：]\s*[^\s]{6,})", "severity": "blocked", "action": "block", "severity_reason": "secret-like credential pattern"},
     ]
 
 

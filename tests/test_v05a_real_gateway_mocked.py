@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.govern_documents import governance_record_from_llm
+from tools.govern_documents import governance_record_from_llm, make_facts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +40,45 @@ class V05ARealGatewayMockedTest(unittest.TestCase):
         self.assertIn("安装", record["evidence"][0]["snippet"])
         self.assertEqual(record["facts"][0]["statement"], "介绍智能体部署方案。")
         self.assertEqual(record["high_value_extractions"][0]["statement"], "需要补充安全配置说明")
+
+    def test_make_facts_emits_generic_fact_schema(self) -> None:
+        governed = {
+            "source_file": "/tmp/quality.md",
+            "category_level1": "质量资料",
+            "category_level2": "8D 复盘",
+            "confidence": 0.82,
+            "governance_mode": "real_gateway",
+            "evidence": [{"page_no": 1, "snippet": "异响原因是装配参数波动，措施是增加首件检验。"}],
+            "facts": [
+                {
+                    "statement": "产品 A 异响，原因是装配参数波动，措施是增加首件检验。",
+                    "confidence": "0.8",
+                }
+            ],
+        }
+
+        facts = make_facts("file_quality", governed)
+
+        self.assertEqual(len(facts), 1)
+        fact = facts[0]
+        self.assertEqual(fact["fact_type"], "problem_solution")
+        self.assertFalse(fact["not_problem_solution"])
+        self.assertEqual(fact["source_file"], "/tmp/quality.md")
+        self.assertIn("fact", fact)
+        self.assertTrue(fact["evidence"])
+
+    def test_make_facts_drops_evidence_free_candidates(self) -> None:
+        governed = {
+            "source_file": "/tmp/tool.md",
+            "category_level1": "产品资料",
+            "category_level2": "工具说明",
+            "confidence": 0.7,
+            "governance_mode": "real_gateway",
+            "evidence": [],
+            "facts": [{"statement": "工具支持多平台集成。"}],
+        }
+
+        self.assertEqual(make_facts("file_tool", governed), [])
 
     def test_fake_gateway_full_flow_and_stage_verification(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -117,6 +156,16 @@ class V05ARealGatewayMockedTest(unittest.TestCase):
             self.assertIn("Embedding mode", report)
             self.assertIn("Pending review items", report)
             self.assertIn("Blocked sensitive hits", report)
+            self.assertIn("Low-risk keyword hits", report)
+
+            facts = read_jsonl(workspace / "metadata/extracted_facts.jsonl")
+            self.assertTrue(facts)
+            self.assertTrue(
+                all(
+                    {"fact_id", "file_id", "source_file", "fact_type", "subject", "fact", "evidence", "confidence", "not_problem_solution"}.issubset(item)
+                    for item in facts
+                )
+            )
 
 
 def run_tool(command: list[str]) -> tuple[subprocess.CompletedProcess[str], dict]:

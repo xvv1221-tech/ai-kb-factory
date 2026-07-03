@@ -123,6 +123,9 @@ def collect(workspace: Path) -> dict[str, Any]:
     pending_review = [item for item in review_items if item.get("status") in {None, "pending"}]
     blocked_review = [item for item in review_items if item.get("status") == "blocked"]
     sensitive_hits = prescan_hits + text_hits
+    raw_sensitive_hits = raw_sensitive_hit_count(sensitive_hits)
+    deduped_sensitive_hits = len(sensitive_hits)
+    dedupe_reduction_rate = round((raw_sensitive_hits - deduped_sensitive_hits) / raw_sensitive_hits, 4) if raw_sensitive_hits else 0.0
     sensitive_buckets = bucket_sensitive_hits(sensitive_hits)
     blocked_sensitive = sensitive_buckets["true_secret_like_hits"]
     warnings = []
@@ -140,6 +143,9 @@ def collect(workspace: Path) -> dict[str, Any]:
         "vision_review_items": vision_review_items,
         "duplicates": duplicates,
         "sensitive_hits": sensitive_hits,
+        "raw_sensitive_hits": raw_sensitive_hits,
+        "deduped_sensitive_hits": deduped_sensitive_hits,
+        "dedupe_reduction_rate": dedupe_reduction_rate,
         "true_secret_like_hits": sensitive_buckets["true_secret_like_hits"],
         "business_sensitive_hits": sensitive_buckets["business_sensitive_hits"],
         "low_risk_keyword_hits": sensitive_buckets["low_risk_keyword_hits"],
@@ -174,6 +180,9 @@ def collect(workspace: Path) -> dict[str, Any]:
             "metadata_records": len(metadata),
             "duplicate_records": len(duplicates),
             "sensitive_hits": len(sensitive_hits),
+            "raw_sensitive_hits": raw_sensitive_hits,
+            "deduped_sensitive_hits": deduped_sensitive_hits,
+            "dedupe_reduction_rate": dedupe_reduction_rate,
             "true_secret_like_hits": len(sensitive_buckets["true_secret_like_hits"]),
             "business_sensitive_hits": len(sensitive_buckets["business_sensitive_hits"]),
             "low_risk_keyword_hits": len(sensitive_buckets["low_risk_keyword_hits"]),
@@ -269,6 +278,9 @@ def render_build_report(bundle: dict[str, Any]) -> str:
             "",
             "## 敏感风险",
             "",
+            f"- Raw sensitive hits: {bundle['raw_sensitive_hits']}",
+            f"- Deduped sensitive hits: {bundle['deduped_sensitive_hits']}",
+            f"- Dedupe reduction rate: {bundle['dedupe_reduction_rate']}",
             f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
             f"- True secret-like hits: {len(bundle['true_secret_like_hits'])}",
             f"- Business sensitive hits: {len(bundle['business_sensitive_hits'])}",
@@ -366,6 +378,9 @@ def render_quality_report(bundle: dict[str, Any]) -> str:
         "",
         "## 敏感风险",
         "",
+        f"- Raw sensitive hits: {bundle['raw_sensitive_hits']}",
+        f"- Deduped sensitive hits: {bundle['deduped_sensitive_hits']}",
+        f"- Dedupe reduction rate: {bundle['dedupe_reduction_rate']}",
         f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
         f"- True secret-like hits: {len(bundle['true_secret_like_hits'])}",
         f"- Business sensitive hits: {len(bundle['business_sensitive_hits'])}",
@@ -440,6 +455,9 @@ def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
         f"- true_secret_like_hits: {len(bundle['true_secret_like_hits'])}",
         f"- business_sensitive_hits: {len(bundle['business_sensitive_hits'])}",
         f"- low_risk_keyword_hits: {len(bundle['low_risk_keyword_hits'])}",
+        f"- raw_sensitive_hits: {bundle['raw_sensitive_hits']}",
+        f"- deduped_sensitive_hits: {bundle['deduped_sensitive_hits']}",
+        f"- dedupe_reduction_rate: {bundle['dedupe_reduction_rate']}",
         f"- extracted_facts 类型分布: `{json.dumps(dict(fact_type_counter), ensure_ascii=False)}`",
         "",
         "## 脱敏样例",
@@ -509,6 +527,16 @@ def bucket_sensitive_hits(hits: list[dict[str, Any]]) -> dict[str, list[dict[str
         else:
             buckets["business_sensitive_hits"].append(hit)
     return buckets
+
+
+def raw_sensitive_hit_count(hits: list[dict[str, Any]]) -> int:
+    total = 0
+    for hit in hits:
+        try:
+            total += int(hit.get("duplicate_count", 1) or 1)
+        except (TypeError, ValueError):
+            total += 1
+    return total
 
 
 def stage_verification_summary(tool_runs: list[dict[str, Any]]) -> dict[str, str]:

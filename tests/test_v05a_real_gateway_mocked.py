@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.govern_documents import governance_record_from_llm, make_facts
+from tools.govern_documents import classify_fact_type, governance_record_from_llm, make_facts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,6 +79,24 @@ class V05ARealGatewayMockedTest(unittest.TestCase):
         }
 
         self.assertEqual(make_facts("file_tool", governed), [])
+
+    def test_fact_typing_prefers_capability_over_safe_security_wording(self) -> None:
+        governed = {"category_level1": "产品资料", "category_level2": "工具说明", "source_file": "/tmp/tool.md"}
+        fact = {"statement": "平台提供安全认证能力，支持统一登录和权限管理。"}
+
+        self.assertEqual(classify_fact_type(fact, governed, fact["statement"]), "capability")
+
+    def test_fact_typing_marks_explicit_data_leak_as_risk(self) -> None:
+        governed = {"category_level1": "产品资料", "category_level2": "部署说明", "source_file": "/tmp/tool.md"}
+        fact = {"statement": "如果密钥明文写入配置，可能导致数据泄露。"}
+
+        self.assertEqual(classify_fact_type(fact, governed, fact["statement"]), "risk")
+
+    def test_fact_typing_does_not_force_problem_solution(self) -> None:
+        governed = {"category_level1": "产品资料", "category_level2": "介绍", "source_file": "/tmp/tool.md"}
+        fact = {"statement": "该文档介绍智能体产品的核心能力和适用场景。"}
+
+        self.assertEqual(classify_fact_type(fact, governed, fact["statement"]), "capability")
 
     def test_fake_gateway_full_flow_and_stage_verification(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

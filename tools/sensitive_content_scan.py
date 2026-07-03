@@ -43,11 +43,16 @@ def main() -> int:
         if not workspace.exists():
             raise FileNotFoundError(f"Workspace does not exist: {workspace}")
         patterns = load_patterns(Path(args.patterns_config))
-        hits = scan_prescan(workspace, patterns) if args.mode == "prescan" else scan_parsed_text(workspace, patterns)
+        raw_hits = scan_prescan(workspace, patterns) if args.mode == "prescan" else scan_parsed_text(workspace, patterns)
+        hits = dedupe_hits(raw_hits)
         blocked_count = sum(1 for hit in hits if hit["severity"] == "blocked" or hit["action"] == "block")
+        raw_count = len(raw_hits)
+        dedupe_reduction = raw_count - len(hits)
         warnings = []
         if hits:
-            warnings.append(f"{len(hits)} sensitive hits found")
+            warnings.append(f"{len(hits)} sensitive hits found after dedupe")
+        if dedupe_reduction:
+            warnings.append(f"{dedupe_reduction} duplicate sensitive hits merged")
         if blocked_count:
             warnings.append(f"{blocked_count} blocked hits require manual handling before LLM governance")
 
@@ -59,7 +64,15 @@ def main() -> int:
                 status="success_with_warnings" if warnings else "success",
                 input_paths=[str(workspace)],
                 output_paths=[],
-                metrics={"mode": args.mode, "hits": len(hits), "blocked_hits": blocked_count, "dry_run": True},
+                metrics={
+                    "mode": args.mode,
+                    "raw_hits": raw_count,
+                    "hits": len(hits),
+                    "deduped_hits": len(hits),
+                    "dedupe_reduction": dedupe_reduction,
+                    "blocked_hits": blocked_count,
+                    "dry_run": True,
+                },
                 warnings=warnings + ["dry-run: no files written and no logs appended"],
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -73,7 +86,14 @@ def main() -> int:
             status="success_with_warnings" if warnings else "success",
             input_paths=[str(workspace_join(workspace, "file_inventory.json"))],
             output_paths=[str(output_path)],
-            metrics={"mode": args.mode, "hits": len(hits), "blocked_hits": blocked_count},
+            metrics={
+                "mode": args.mode,
+                "raw_hits": raw_count,
+                "hits": len(hits),
+                "deduped_hits": len(hits),
+                "dedupe_reduction": dedupe_reduction,
+                "blocked_hits": blocked_count,
+            },
             warnings=warnings,
         )
         safe_log_tool_result(workspace, result)
@@ -152,9 +172,61 @@ def match_patterns(
                     "rule_id": pattern["id"],
                     "rule_group": pattern.get("rule_group", "sensitive"),
                     "severity_reason": severity_reason,
+                    "duplicate_count": 1,
+                    "dedupe_key": "",
                 }
             )
     return hits
+
+
+def dedupe_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    representatives: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    secret_index = 0
+    for hit in hits:
+        record = dict(hit)
+        if is_secret_like_hit(record):
+            secret_index += 1
+            record["duplicate_count"] = 1
+            record["dedupe_key"] = f"secret:{secret_index}:{dedupe_key(record)}"
+            representatives.append(record)
+            continue
+        key = dedupe_key(record)
+        record["dedupe_key"] = key
+        if key in by_key:
+            by_key[key]["duplicate_count"] = int(by_key[key].get("duplicate_count", 1) or 1) + 1
+            continue
+        record["duplicate_count"] = 1
+        by_key[key] = record
+        representatives.append(record)
+    return representatives
+
+
+def dedupe_key(hit: dict[str, Any]) -> str:
+    return "|".join(
+        [
+            str(hit.get("file_id", "")),
+            str(hit.get("rule_id") or hit.get("pattern_id") or hit.get("hit_type", "")),
+            normalized_location(str(hit.get("location", ""))),
+            str(hit.get("matched_text_masked", "")),
+        ]
+    )
+
+
+def normalized_location(location: str) -> str:
+    page_match = re.search(r"page:(\d+)", location)
+    if page_match:
+        return f"page:{page_match.group(1)}"
+    return re.sub(r"[:#]\d+$", "", location.strip().lower()) or "unknown"
+
+
+def is_secret_like_hit(hit: dict[str, Any]) -> bool:
+    return (
+        hit.get("rule_group") == "true_secret"
+        or hit.get("hit_type") in {"api_secret", "token", "secret"}
+        or hit.get("severity") == "blocked"
+        or hit.get("action") == "block"
+    )
 
 
 def resolve_hit_severity(pattern: dict[str, str], text: str, match: re.Match[str]) -> tuple[str, str, str]:

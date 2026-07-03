@@ -374,6 +374,9 @@ def build_messages(payload: dict[str, Any], *, task: str) -> list[dict[str, str]
     user = (
         f"任务: {task}\n"
         "请分类、摘要、抽取实体和证据；对质量资料、会议纪要、研发项目资料、工艺资料做轻量问题抽取。\n"
+        "事实类型必须保守：产品/工具能力优先 capability，安装配置步骤优先 setup_step，用法说明优先 usage_note；"
+        "只有明确风险、限制、失败、泄露、合规问题、禁止、不可用等表达时才输出 risk；"
+        "没有明确问题/原因/措施时不要强行输出 problem_solution。\n"
         "FILE_CONTEXT_JSON:\n"
         f"{json.dumps(payload, ensure_ascii=False)}\n"
         "END_FILE_CONTEXT_JSON"
@@ -640,7 +643,7 @@ def classify_fact_type(fact: dict[str, Any], governed: dict[str, Any], fact_text
     haystack = f"{category_text}\n{fact_text}".lower()
     if has_problem_solution_shape(fact, haystack):
         return "problem_solution"
-    if re.search(r"风险|安全|合规|泄露|密钥|隐私", haystack):
+    if is_risk_fact(haystack):
         return "risk"
     if re.search(r"限制|局限|不支持|不足|缺少|无法", haystack):
         return "limitation"
@@ -676,6 +679,13 @@ def has_problem_solution_shape(fact: dict[str, Any], haystack: str) -> bool:
             fact.get("action") or fact.get("measure") or fact.get("solution") or fact.get("countermeasure") or re.search(r"措施|解决|改进|修复|处理|增加|调整", haystack)
         )
     return bool(re.search(r"问题|异常|故障|缺陷|不良|出现|原因", haystack) and re.search(r"措施|解决|改进|修复|处理|增加|调整", haystack))
+
+
+def is_risk_fact(haystack: str) -> bool:
+    risk_terms = r"风险|失败|错误|泄露|泄漏|暴露|合规问题|违规|禁止|不可用|安全风险|数据风险|部署风险|业务风险"
+    if re.search(risk_terms, haystack):
+        return True
+    return bool(re.search(r"可能|容易|导致|造成|引发", haystack) and re.search(r"泄露|泄漏|失败|错误|不可用|违规|损失|风险", haystack))
 
 
 def make_relations(file_id: str, governed: dict[str, Any]) -> list[dict[str, Any]]:

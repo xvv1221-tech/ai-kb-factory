@@ -15,7 +15,10 @@ All tools in this directory are Runtime neutral. Hermes or any other Agent Runti
 - `build_contextual_chunks.py`: 500-char chunks with 50-char overlap and context headers.
 - `build_vector_index.py`: deterministic mock or OpenAI-compatible real vector index.
 - `search_baseline.py`: Shadow Baseline smoke retrieval.
+- `build_fts_index.py`: SQLite FTS5 index over contextual chunks.
+- `search_fts.py`: FTS5-only retrieval for one query.
+- `search_hybrid.py`: Vector + FTS5 reciprocal rank fusion retrieval for one query.
 - `generate_eval_question_candidates.py`: rule-based retrieval eval candidate generation for human review.
-- `eval_retrieval.py`: retrieval-only evaluation with Recall@5, MRR, Hit@K, source hit, term hit, and rejection metrics.
+- `eval_retrieval.py`: retrieval-only evaluation for vector, FTS5, or hybrid retrievers with Recall@5, MRR, Hit@K, source hit, term hit, rejection metrics, and hybrid comparison report.
 - `generate_wiki_seed.py`: navigation-only wiki seed.
 - `generate_build_report.py`: build, cost, and quality reports.

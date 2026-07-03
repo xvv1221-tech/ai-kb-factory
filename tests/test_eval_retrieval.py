@@ -66,6 +66,50 @@ class EvalRetrievalTest(unittest.TestCase):
             self.assertIn("Rejection false positive rate: 0.5", report)
             self.assertIn("是否建议进入 FTS5 + RRF", report)
 
+    def test_eval_retrieval_supports_vector_fts_and_hybrid(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            make_eval_workspace(workspace)
+            build_fts = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/build_fts_index.py"), "--workspace", str(workspace)],
+                cwd=REPO_ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(build_fts.returncode, 0, build_fts.stdout + build_fts.stderr)
+
+            for retriever in ("vector", "fts", "hybrid"):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "tools/eval_retrieval.py"),
+                        "--workspace",
+                        str(workspace),
+                        "--questions",
+                        str(workspace / "evals/golden_questions.jsonl"),
+                        "--rejection-questions",
+                        str(workspace / "evals/rejection_questions.jsonl"),
+                        "--top-k",
+                        "5",
+                        "--retriever",
+                        retriever,
+                    ],
+                    cwd=REPO_ROOT,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                metrics = read_json(workspace / f"evals/{retriever}_eval_metrics.json")
+                self.assertEqual(metrics["retriever"], retriever)
+                self.assertEqual(metrics["golden_question_count"], 3)
+
+            comparison_report = (workspace / "evals/hybrid_comparison_report.md").read_text(encoding="utf-8")
+            self.assertIn("Vector-only Metrics", comparison_report)
+            self.assertIn("FTS-only Metrics", comparison_report)
+            self.assertIn("Hybrid RRF Metrics", comparison_report)
+
 
 def make_eval_workspace(workspace: Path) -> None:
     (workspace / "chunks").mkdir(parents=True)

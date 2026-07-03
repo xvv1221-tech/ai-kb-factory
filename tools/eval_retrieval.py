@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Run formal retrieval-only evaluation over a workspace vector index."""
+"""Run formal retrieval-only evaluation over workspace retrievers."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -16,15 +14,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from kb_harness.embedding_gateway import EmbeddingGateway
 from kb_harness.io_utils import read_json, read_jsonl, write_json, write_jsonl
 from kb_harness.log_utils import safe_log_tool_result
 from kb_harness.path_utils import resolve_path, resolve_workspace, workspace_join
+from kb_harness.retrieval_utils import (
+    build_query_vectors,
+    chunk_text,
+    reciprocal_rank_fusion,
+    search_fts_index,
+    search_vector,
+    strip_internal_fields,
+)
 from kb_harness.tool_result import build_tool_result, utc_now
-from kb_harness.vector_utils import cosine_similarity, fake_embedding
 
 TOOL_NAME = "eval_retrieval.py"
 STAGE_ID = "stage_8_retrieval_eval"
+RETRIEVERS = ("vector", "fts", "hybrid")
 
 
 def main() -> int:
@@ -33,7 +38,7 @@ def main() -> int:
     parser.add_argument("--questions", required=True, help="Golden questions JSONL path.")
     parser.add_argument("--rejection-questions", required=True, help="Rejection questions JSONL path.")
     parser.add_argument("--top-k", type=int, default=5)
-    parser.add_argument("--retriever", choices=["vector"], default="vector")
+    parser.add_argument("--retriever", choices=RETRIEVERS, default="vector")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -41,9 +46,8 @@ def main() -> int:
     workspace = resolve_workspace(args.workspace)
     questions_path = resolve_path(args.questions)
     rejection_path = resolve_path(args.rejection_questions)
-    results_path = workspace_join(workspace, "evals/retrieval_eval_results.jsonl")
-    metrics_path = workspace_join(workspace, "evals/retrieval_eval_metrics.json")
-    report_path = workspace_join(workspace, "evals/retrieval_eval_report.md")
+    results_path, metrics_path, report_path = eval_output_paths(workspace, args.retriever)
+    comparison_path = workspace_join(workspace, "evals/hybrid_comparison_report.md")
 
     try:
         bundle = run_eval(
@@ -67,7 +71,7 @@ def main() -> int:
                 status="success_with_warnings" if warnings else "success",
                 input_paths=[
                     str(workspace_join(workspace, "chunks/chunks.jsonl")),
-                    str(workspace_join(workspace, "indexes/vector/embeddings.jsonl")),
+                    str(retriever_index_path(workspace, args.retriever)),
                     str(questions_path),
                     str(rejection_path),
                 ],
@@ -81,6 +85,13 @@ def main() -> int:
         write_jsonl(results_path, bundle["results"])
         write_json(metrics_path, bundle["metrics"])
         report_path.write_text(render_report(bundle), encoding="utf-8")
+        output_paths = [str(results_path), str(metrics_path), str(report_path)]
+        if args.retriever == "vector":
+            write_legacy_vector_outputs(workspace, bundle)
+        comparison_report = render_comparison_report(workspace)
+        if comparison_report:
+            comparison_path.write_text(comparison_report, encoding="utf-8")
+            output_paths.append(str(comparison_path))
         result = build_tool_result(
             tool_name=TOOL_NAME,
             stage_id=STAGE_ID,
@@ -88,11 +99,11 @@ def main() -> int:
             status="success_with_warnings" if warnings else "success",
             input_paths=[
                 str(workspace_join(workspace, "chunks/chunks.jsonl")),
-                str(workspace_join(workspace, "indexes/vector/embeddings.jsonl")),
+                str(retriever_index_path(workspace, args.retriever)),
                 str(questions_path),
                 str(rejection_path),
             ],
-            output_paths=[str(results_path), str(metrics_path), str(report_path)],
+            output_paths=output_paths,
             metrics=bundle["metrics"],
             warnings=warnings,
         )
@@ -124,21 +135,42 @@ def run_eval(
     top_k: int,
     retriever: str,
 ) -> dict[str, Any]:
-    if retriever != "vector":
-        raise ValueError("Only vector retriever is supported in v0.5a retrieval eval")
     chunks = read_jsonl(workspace_join(workspace, "chunks/chunks.jsonl"))
-    embeddings = read_jsonl(workspace_join(workspace, "indexes/vector/embeddings.jsonl"))
     manifest = read_json(workspace_join(workspace, "indexes/vector_manifest.json"), default={}) or {}
     questions = read_jsonl(questions_path)
     rejection_questions = read_jsonl(rejection_path)
     if not chunks:
         raise FileNotFoundError("chunks/chunks.jsonl is empty or missing")
-    if not embeddings:
-        raise FileNotFoundError("indexes/vector/embeddings.jsonl is empty or missing")
+    if retriever not in RETRIEVERS:
+        raise ValueError(f"Unsupported retriever: {retriever}")
 
-    embedding_by_chunk = {item.get("chunk_id"): item.get("vector") for item in embeddings}
+    embedding_by_chunk: dict[Any, Any] = {}
+    if retriever in {"vector", "hybrid"}:
+        embeddings = read_jsonl(workspace_join(workspace, "indexes/vector/embeddings.jsonl"))
+        if not embeddings:
+            raise FileNotFoundError("indexes/vector/embeddings.jsonl is empty or missing")
+        embedding_by_chunk = {item.get("chunk_id"): item.get("vector") for item in embeddings}
+    if retriever in {"fts", "hybrid"} and not workspace_join(workspace, "indexes/fts/fts.sqlite").exists():
+        raise FileNotFoundError("indexes/fts/fts.sqlite is missing; run tools/build_fts_index.py first")
+
     query_texts = [str(item.get("question", "")) for item in questions + rejection_questions]
-    query_vectors, query_embedding_info = build_query_vectors(workspace, manifest, query_texts)
+    query_vectors: dict[str, list[float]] = {}
+    query_embedding_info: dict[str, Any] = {
+        "query_embedding_mode": "not_required",
+        "query_embedding_provider": None,
+        "query_embedding_model": None,
+        "query_embedding_fallback_used": False,
+        "query_embedding_cache_hits": 0,
+        "query_embedding_cache_misses": 0,
+    }
+    if retriever in {"vector", "hybrid"}:
+        query_vectors, query_embedding_info = build_query_vectors(
+            workspace,
+            manifest,
+            query_texts,
+            task_type=f"eval_retrieval_{retriever}_query_embedding",
+            cache_path=workspace_join(workspace, "evals/query_embeddings.jsonl"),
+        )
     corpus_index = build_corpus_index(chunks)
 
     golden_results = [
@@ -149,6 +181,8 @@ def run_eval(
             query_vector=query_vectors.get(str(item.get("question", ""))),
             corpus_index=corpus_index,
             top_k=top_k,
+            workspace=workspace,
+            retriever=retriever,
         )
         for item in questions
     ]
@@ -159,6 +193,8 @@ def run_eval(
             embedding_by_chunk=embedding_by_chunk,
             query_vector=query_vectors.get(str(item.get("question", ""))),
             top_k=top_k,
+            workspace=workspace,
+            retriever=retriever,
         )
         for item in rejection_questions
     ]
@@ -180,33 +216,7 @@ def run_eval(
         "golden_results": golden_results,
         "rejection_results": rejection_results,
         "metrics": metrics,
-    }
-
-
-def build_query_vectors(workspace: Path, manifest: dict[str, Any], queries: list[str]) -> tuple[dict[str, list[float]], dict[str, Any]]:
-    dimension = int(manifest.get("dimension") or 32)
-    if manifest.get("embedding_mode") == "real" and manifest.get("fallback_used") is False:
-        gateway = EmbeddingGateway(
-            workspace,
-            mode="real",
-            provider=manifest.get("provider"),
-            model=manifest.get("model"),
-            dimensions=dimension,
-            require_real=True,
-        )
-        vectors = gateway.embed(queries, task_type="eval_retrieval_query_embedding")
-        return dict(zip(queries, vectors)), {
-            "query_embedding_mode": gateway.mode,
-            "query_embedding_provider": gateway.provider,
-            "query_embedding_model": gateway.model,
-            "query_embedding_fallback_used": gateway.fallback_used,
-        }
-    return {query: fake_embedding(query, dimensions=dimension) for query in queries}, {
-        "query_embedding_mode": "mock",
-        "query_embedding_provider": "fake",
-        "query_embedding_model": "fake-embedding",
-        "query_embedding_fallback_used": False,
-    }
+}
 
 
 def evaluate_golden_question(
@@ -217,10 +227,20 @@ def evaluate_golden_question(
     query_vector: list[float] | None,
     corpus_index: dict[str, Any],
     top_k: int,
+    workspace: Path,
+    retriever: str,
 ) -> dict[str, Any]:
     expected_sources = normalize_list(question.get("expected_source_files"))
     expected_terms = normalize_list(question.get("expected_terms"))
-    retrieved = retrieve(question.get("question", ""), chunks, embedding_by_chunk, query_vector=query_vector, top_k=top_k)
+    retrieved = retrieve(
+        question.get("question", ""),
+        chunks,
+        embedding_by_chunk,
+        query_vector=query_vector,
+        top_k=top_k,
+        workspace=workspace,
+        retriever=retriever,
+    )
     first_rank = None
     source_hit = False
     found_terms: set[str] = set()
@@ -276,9 +296,19 @@ def evaluate_rejection_question(
     embedding_by_chunk: dict[Any, Any],
     query_vector: list[float] | None,
     top_k: int,
+    workspace: Path,
+    retriever: str,
 ) -> dict[str, Any]:
     forbidden_terms = normalize_list(question.get("forbidden_overlap_terms"))
-    retrieved = retrieve(question.get("question", ""), chunks, embedding_by_chunk, query_vector=query_vector, top_k=top_k)
+    retrieved = retrieve(
+        question.get("question", ""),
+        chunks,
+        embedding_by_chunk,
+        query_vector=query_vector,
+        top_k=top_k,
+        workspace=workspace,
+        retriever=retriever,
+    )
     found_terms: set[str] = set()
     for item in retrieved:
         text = item.pop("_text", "")
@@ -307,33 +337,25 @@ def retrieve(
     *,
     query_vector: list[float] | None,
     top_k: int,
+    workspace: Path,
+    retriever: str,
 ) -> list[dict[str, Any]]:
     query_text = str(query or "")
-    query_terms = set(tokenize(query_text))
-    scored = []
-    for chunk in chunks:
-        text = chunk_text(chunk)
-        lexical = lexical_score(query_terms, text)
-        vector = embedding_by_chunk.get(chunk.get("chunk_id"))
-        vector_score = cosine_similarity(query_vector or [], vector) if isinstance(vector, list) else 0.0
-        score = lexical + max(0.0, vector_score)
-        scored.append((score, chunk, lexical, vector_score))
-    top = sorted(scored, key=lambda item: item[0], reverse=True)[:top_k]
-    return [
-        {
-            "rank": rank,
-            "chunk_id": chunk.get("chunk_id"),
-            "file_id": chunk.get("file_id"),
-            "source_ref": chunk.get("source_ref"),
-            "page_no": chunk.get("page_no"),
-            "score": round(float(score), 6),
-            "lexical_score": round(float(lexical), 6),
-            "vector_score": round(float(vector_score), 6),
-            "_source_file": str(chunk.get("source_file", "")),
-            "_text": chunk_text(chunk),
-        }
-        for rank, (score, chunk, lexical, vector_score) in enumerate(top, start=1)
-    ]
+    if retriever == "vector":
+        return search_vector(query_text, chunks, embedding_by_chunk, query_vector=query_vector, top_k=top_k)
+    if retriever == "fts":
+        return search_fts_index(workspace, query_text, top_k=top_k)
+    if retriever == "hybrid":
+        vector_results = search_vector(
+            query_text,
+            chunks,
+            embedding_by_chunk,
+            query_vector=query_vector,
+            top_k=max(top_k, 20),
+        )
+        fts_results = search_fts_index(workspace, query_text, top_k=max(top_k, 20))
+        return reciprocal_rank_fusion(vector_results, fts_results, top_k=top_k)
+    raise ValueError(f"Unsupported retriever: {retriever}")
 
 
 def compute_metrics(
@@ -474,6 +496,208 @@ def render_report(bundle: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def eval_output_paths(workspace: Path, retriever: str) -> tuple[Path, Path, Path]:
+    return (
+        workspace_join(workspace, f"evals/{retriever}_eval_results.jsonl"),
+        workspace_join(workspace, f"evals/{retriever}_eval_metrics.json"),
+        workspace_join(workspace, f"evals/{retriever}_eval_report.md"),
+    )
+
+
+def retriever_index_path(workspace: Path, retriever: str) -> Path:
+    if retriever == "fts":
+        return workspace_join(workspace, "indexes/fts/fts.sqlite")
+    if retriever == "hybrid":
+        return workspace_join(workspace, "indexes")
+    return workspace_join(workspace, "indexes/vector/embeddings.jsonl")
+
+
+def write_legacy_vector_outputs(workspace: Path, bundle: dict[str, Any]) -> None:
+    write_jsonl(workspace_join(workspace, "evals/retrieval_eval_results.jsonl"), bundle["results"])
+    write_json(workspace_join(workspace, "evals/retrieval_eval_metrics.json"), bundle["metrics"])
+    workspace_join(workspace, "evals/retrieval_eval_report.md").write_text(render_report(bundle), encoding="utf-8")
+
+
+def render_comparison_report(workspace: Path) -> str:
+    metrics_by_retriever = {
+        retriever: read_json(workspace_join(workspace, f"evals/{retriever}_eval_metrics.json"), default=None)
+        for retriever in RETRIEVERS
+    }
+    results_by_retriever = {
+        retriever: read_jsonl(workspace_join(workspace, f"evals/{retriever}_eval_results.jsonl"))
+        for retriever in RETRIEVERS
+    }
+    if not any(metrics_by_retriever.values()):
+        return ""
+
+    reference = next((metrics for metrics in metrics_by_retriever.values() if metrics), {})
+    lines = [
+        "# Hybrid Retrieval Comparison Report",
+        "",
+        "## 1. Eval Set Summary",
+        "",
+        f"- Golden questions: {reference.get('golden_question_count', 'not_run')}",
+        f"- Rejection questions: {reference.get('rejection_question_count', 'not_run')}",
+        f"- Top K: {reference.get('top_k', 'not_run')}",
+        "",
+        "## 2. Vector-only Metrics",
+        "",
+        *format_metrics_block(metrics_by_retriever.get("vector")),
+        "",
+        "## 3. FTS-only Metrics",
+        "",
+        *format_metrics_block(metrics_by_retriever.get("fts")),
+        "",
+        "## 4. Hybrid RRF Metrics",
+        "",
+        *format_metrics_block(metrics_by_retriever.get("hybrid")),
+        "",
+        "## 5. Which Retriever Wins By Question Type",
+        "",
+    ]
+    winners = question_type_winners(results_by_retriever)
+    if not winners:
+        lines.append("- Not enough completed retriever runs to compare.")
+    for qtype, winner in sorted(winners.items()):
+        lines.append(f"- {qtype}: {winner}")
+
+    comparisons = compare_question_ranks(results_by_retriever)
+    lines.extend(["", "## 6. Cases Where FTS Beats Vector", ""])
+    lines.extend(format_case_block(comparisons["fts_beats_vector"]))
+    lines.extend(["", "## 7. Cases Where Vector Beats FTS", ""])
+    lines.extend(format_case_block(comparisons["vector_beats_fts"]))
+    lines.extend(["", "## 8. Cases Where Hybrid Improves", ""])
+    lines.extend(format_case_block(comparisons["hybrid_improves"]))
+    lines.extend(["", "## 9. Cases Where Hybrid Hurts", ""])
+    lines.extend(format_case_block(comparisons["hybrid_hurts"]))
+    lines.extend(["", "## 10. Recommendation", ""])
+    lines.extend(format_retriever_recommendation(metrics_by_retriever))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def format_metrics_block(metrics: dict[str, Any] | None) -> list[str]:
+    if not metrics:
+        return ["- Not run yet."]
+    keys = [
+        "recall_at_5",
+        "mrr",
+        "hit_at_1",
+        "hit_at_3",
+        "hit_at_5",
+        "source_file_hit_rate",
+        "expected_term_hit_rate",
+        "rejection_false_positive_rate",
+    ]
+    return [f"- {key}: {metrics.get(key)}" for key in keys]
+
+
+def question_type_winners(results_by_retriever: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
+    scores: dict[str, dict[str, list[float]]] = {}
+    for retriever, results in results_by_retriever.items():
+        for item in golden_only(results):
+            qtype = str(item.get("question_type") or "unknown")
+            rank = item.get("first_relevant_rank")
+            score = 1.0 / int(rank) if rank else 0.0
+            scores.setdefault(qtype, {}).setdefault(retriever, []).append(score)
+    winners = {}
+    for qtype, by_retriever in scores.items():
+        averages = {
+            retriever: sum(values) / len(values)
+            for retriever, values in by_retriever.items()
+            if values
+        }
+        if averages:
+            best_score = max(averages.values())
+            best_retrievers = sorted(
+                retriever for retriever, score in averages.items() if round(score, 8) == round(best_score, 8)
+            )
+            winners[qtype] = f"{'/'.join(best_retrievers)} (avg reciprocal rank={round(best_score, 4)})"
+    return winners
+
+
+def compare_question_ranks(results_by_retriever: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    by_retriever = {
+        retriever: {item.get("question_id"): item for item in golden_only(results)}
+        for retriever, results in results_by_retriever.items()
+    }
+    question_ids = set().union(*(set(items.keys()) for items in by_retriever.values()))
+    output = {
+        "fts_beats_vector": [],
+        "vector_beats_fts": [],
+        "hybrid_improves": [],
+        "hybrid_hurts": [],
+    }
+    for question_id in sorted(question_ids):
+        vector = by_retriever.get("vector", {}).get(question_id)
+        fts = by_retriever.get("fts", {}).get(question_id)
+        hybrid = by_retriever.get("hybrid", {}).get(question_id)
+        ranks = {
+            "vector": rank_value(vector),
+            "fts": rank_value(fts),
+            "hybrid": rank_value(hybrid),
+        }
+        qtype = next((item.get("question_type") for item in (vector, fts, hybrid) if item), "unknown")
+        case = {"question_id": question_id, "question_type": qtype, **ranks}
+        if vector and fts and ranks["fts"] < ranks["vector"]:
+            output["fts_beats_vector"].append(case)
+        if vector and fts and ranks["vector"] < ranks["fts"]:
+            output["vector_beats_fts"].append(case)
+        if hybrid and (vector or fts) and ranks["hybrid"] < min(ranks["vector"], ranks["fts"]):
+            output["hybrid_improves"].append(case)
+        if hybrid and (vector or fts) and ranks["hybrid"] > min(ranks["vector"], ranks["fts"]):
+            output["hybrid_hurts"].append(case)
+    return output
+
+
+def golden_only(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [item for item in results if item.get("record_type") == "golden"]
+
+
+def rank_value(item: dict[str, Any] | None) -> int:
+    if not item or not item.get("first_relevant_rank"):
+        return 10**6
+    return int(item["first_relevant_rank"])
+
+
+def format_case_block(cases: list[dict[str, Any]]) -> list[str]:
+    if not cases:
+        return ["- None."]
+    return [
+        "- {question_id} | type={question_type} | vector={vector} | fts={fts} | hybrid={hybrid}".format(**case)
+        for case in cases[:10]
+    ]
+
+
+def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
+    vector = metrics_by_retriever.get("vector") or {}
+    fts = metrics_by_retriever.get("fts") or {}
+    hybrid = metrics_by_retriever.get("hybrid") or {}
+    if not vector or not fts or not hybrid:
+        return [
+            "- keep vector-only: yes until all comparison runs complete.",
+            "- add FTS: yes, but run all metrics before defaulting it.",
+            "- enable hybrid by default: no, comparison is incomplete.",
+            "- use query-type routing later: yes, after expanded eval.",
+        ]
+    hybrid_not_worse_than_vector = (
+        float(hybrid.get("recall_at_5") or 0) >= float(vector.get("recall_at_5") or 0)
+        and float(hybrid.get("mrr") or 0) >= float(vector.get("mrr") or 0)
+        and float(hybrid.get("rejection_false_positive_rate") or 1) <= float(vector.get("rejection_false_positive_rate") or 1)
+    )
+    hybrid_not_worse_than_fts = (
+        float(hybrid.get("recall_at_5") or 0) >= float(fts.get("recall_at_5") or 0)
+        and float(hybrid.get("mrr") or 0) >= float(fts.get("mrr") or 0)
+        and float(hybrid.get("rejection_false_positive_rate") or 1) <= float(fts.get("rejection_false_positive_rate") or 1)
+    )
+    return [
+        f"- keep vector-only: {'no as sole default' if hybrid_not_worse_than_vector else 'yes as fallback/default'}",
+        "- add FTS: yes, it provides a lexical baseline and comparison surface.",
+        f"- enable hybrid by default: {'yes for smoke-stage retrieval' if hybrid_not_worse_than_vector and hybrid_not_worse_than_fts else 'not yet; keep behind a flag while FTS-only wins this small eval'}",
+        "- use query-type routing later: yes, after the eval set is expanded.",
+    ]
+
+
 def recommend_rrf(metrics: dict[str, Any]) -> str:
     if metrics["recall_at_5"] < 0.85 or metrics["expected_term_hit_rate"] is None or metrics["expected_term_hit_rate"] < 0.8:
         return "yes - vector-only retrieval still needs lexical/FTS comparison and RRF fallback."
@@ -563,20 +787,6 @@ def is_relevant(result: dict[str, Any]) -> bool:
     return bool(result.get("source_hit") or result.get("expected_terms_hit"))
 
 
-def strip_internal_fields(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    cleaned = []
-    for item in results:
-        record = dict(item)
-        record.pop("_source_file", None)
-        record.pop("_text", None)
-        cleaned.append(record)
-    return cleaned
-
-
-def chunk_text(chunk: dict[str, Any]) -> str:
-    return str(chunk.get("chunk_text") or chunk.get("text") or "")
-
-
 def normalize_list(value: Any) -> list[str]:
     if value is None:
         return []
@@ -585,18 +795,6 @@ def normalize_list(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value.strip()] if value.strip() else []
     return [str(value).strip()]
-
-
-def tokenize(text: str) -> list[str]:
-    return [token.lower() for token in re.findall(r"[A-Za-z0-9_\u4e00-\u9fff]{2,}", text)]
-
-
-def lexical_score(query_terms: set[str], text: str) -> float:
-    if not query_terms:
-        return 0.0
-    haystack = text.lower()
-    hits = sum(1 for term in query_terms if term.lower() in haystack)
-    return hits / len(query_terms)
 
 
 if __name__ == "__main__":

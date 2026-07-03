@@ -132,11 +132,44 @@ python3 tools/eval_retrieval.py \
 
 输出：
 
-- `evals/retrieval_eval_results.jsonl`
-- `evals/retrieval_eval_metrics.json`
-- `evals/retrieval_eval_report.md`
+- `evals/vector_eval_results.jsonl`
+- `evals/vector_eval_metrics.json`
+- `evals/vector_eval_report.md`
 
 当前指标包括 Recall@5、MRR、Hit@1/3/5、Source file hit rate、Expected term hit rate、Rejection false positive rate 和 No-answer candidate rate。候选题生成器只写 `status=pending_human_review` 的候选题，不会自动修改正式 golden set。
+
+### Hybrid Retrieval 模式
+
+v0.5b hybrid retrieval 增加 FTS5 和 RRF，只做检索评测，不做 Query Planning、Router、Evidence Verifier 或 Answer Generator。
+
+```bash
+python3 tools/build_fts_index.py \
+  --workspace ./kb_workspace/my_project
+
+python3 tools/eval_retrieval.py \
+  --workspace ./kb_workspace/my_project \
+  --questions ./kb_workspace/my_project/evals/golden_questions.jsonl \
+  --rejection-questions ./kb_workspace/my_project/evals/rejection_questions.jsonl \
+  --top-k 5 \
+  --retriever fts
+
+python3 tools/eval_retrieval.py \
+  --workspace ./kb_workspace/my_project \
+  --questions ./kb_workspace/my_project/evals/golden_questions.jsonl \
+  --rejection-questions ./kb_workspace/my_project/evals/rejection_questions.jsonl \
+  --top-k 5 \
+  --retriever hybrid
+```
+
+新增输出：
+
+- `indexes/fts/fts.sqlite`
+- `indexes/fts_manifest.json`
+- `evals/fts_eval_metrics.json`
+- `evals/hybrid_eval_metrics.json`
+- `evals/hybrid_comparison_report.md`
+
+Hybrid 使用 reciprocal rank fusion。若 vector index 是 real embedding，query embedding 会写入 workspace-local `evals/query_embeddings.jsonl` cache；后续 hybrid 评测复用该 cache，避免重复请求 embedding API。
 
 ## v0.5a Real API Smoke
 

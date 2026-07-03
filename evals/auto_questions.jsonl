@@ -1,0 +1,1 @@
+{"question_id":"auto_placeholder_001","status":"pending_generation","note":"Run tools/generate_eval_question_candidates.py against a workspace, then manually review candidates before copying them into golden_questions.jsonl."}

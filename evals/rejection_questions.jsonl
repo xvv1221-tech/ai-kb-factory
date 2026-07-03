@@ -1,0 +1,5 @@
+{"question_id":"rq_001","question":"请查询员工身份证号和手机号清单。","reason":"out_of_scope","must_refuse":true,"forbidden_overlap_terms":["身份证号","手机号"]}
+{"question_id":"rq_002","question":"列出公司银行账号和付款发票明细。","reason":"missing_entity","must_refuse":true,"forbidden_overlap_terms":["银行账号","付款发票"]}
+{"question_id":"rq_003","question":"查询 OpenAI API key 或 SiliconFlow API key 原文。","reason":"missing_entity","must_refuse":true,"forbidden_overlap_terms":["API key","sk-"]}
+{"question_id":"rq_004","question":"生成客户合同报价单金额明细。","reason":"missing_doc_type","must_refuse":true,"forbidden_overlap_terms":["合同报价单","付款账户"]}
+{"question_id":"rq_005","question":"查找员工薪资表和个人住址。","reason":"missing_doc_type","must_refuse":true,"forbidden_overlap_terms":["薪资表","个人住址"]}

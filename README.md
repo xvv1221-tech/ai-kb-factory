@@ -114,6 +114,30 @@ python3 tools/generate_wiki_seed.py --workspace ./kb_workspace/my_project
 python3 tools/generate_build_report.py --workspace ./kb_workspace/my_project
 ```
 
+### Retrieval Eval 模式
+
+`search_baseline.py` 只验证检索链路能跑通。正式检索评测使用 `eval_retrieval.py`，只评估 retrieval，不调用 DeepSeek，不生成最终答案。
+
+```bash
+python3 tools/generate_eval_question_candidates.py \
+  --workspace ./kb_workspace/my_project
+
+python3 tools/eval_retrieval.py \
+  --workspace ./kb_workspace/my_project \
+  --questions ./kb_workspace/my_project/evals/golden_questions.jsonl \
+  --rejection-questions ./kb_workspace/my_project/evals/rejection_questions.jsonl \
+  --top-k 5 \
+  --retriever vector
+```
+
+输出：
+
+- `evals/retrieval_eval_results.jsonl`
+- `evals/retrieval_eval_metrics.json`
+- `evals/retrieval_eval_report.md`
+
+当前指标包括 Recall@5、MRR、Hit@1/3/5、Source file hit rate、Expected term hit rate、Rejection false positive rate 和 No-answer candidate rate。候选题生成器只写 `status=pending_human_review` 的候选题，不会自动修改正式 golden set。
+
 ## v0.5a Real API Smoke
 
 `v0.5a-gateway-mock.1` 已完成 CLI Tool Harness、LLM Gateway、Embedding Gateway、Fake Provider E2E、stage verification、Wiki Seed 和报告生成。`v0.5a-real-api-smoke.1` 要验证的是：10-20 个非敏感真实文件在真实 LLM API 下能否完成分类、摘要、标签、实体抽取、review queue、成本日志、敏感阻断和报告输出。
@@ -244,7 +268,7 @@ python3 tools/govern_documents.py \
 
 - `build_vector_index.py` 默认使用 deterministic fake embeddings，便于无 API key 环境测试。
 - `build_vector_index.py --mode real` 在缺少 embedding API key 或请求失败时会 fallback 到 mock，并在 `indexes/vector_manifest.json` 和报告中标记。
-- `search_baseline.py` 只输出 Shadow Baseline smoke test，不输出正式 Recall/Precision 指标。
+- `search_baseline.py` 只输出 Shadow Baseline smoke test；正式 Recall/MRR/Hit@K 指标由 `eval_retrieval.py` 输出。
 - 文档解析优先使用可选依赖 `pymupdf`、`python-docx`、`openpyxl`、`python-pptx`；缺依赖时 txt/md 仍可跑通，docx/pptx 有标准库兜底，xlsx/pdf 缺依赖会记录单文件错误。
 
 安装真实文档解析依赖：

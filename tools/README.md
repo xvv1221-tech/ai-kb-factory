@@ -13,7 +13,9 @@ All tools in this directory are Runtime neutral. Hermes or any other Agent Runti
 - `govern_documents.py`: mock metadata generation; real Gateway mode is blocked in this round.
 - `detect_duplicates.py`: SHA256 duplicate and filename-version hints.
 - `build_contextual_chunks.py`: 500-char chunks with 50-char overlap and context headers.
-- `build_vector_index.py`: deterministic mock vector index.
+- `build_vector_index.py`: deterministic mock or OpenAI-compatible real vector index.
 - `search_baseline.py`: Shadow Baseline smoke retrieval.
+- `generate_eval_question_candidates.py`: rule-based retrieval eval candidate generation for human review.
+- `eval_retrieval.py`: retrieval-only evaluation with Recall@5, MRR, Hit@K, source hit, term hit, and rejection metrics.
 - `generate_wiki_seed.py`: navigation-only wiki seed.
 - `generate_build_report.py`: build, cost, and quality reports.

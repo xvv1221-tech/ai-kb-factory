@@ -30,14 +30,14 @@ class ProviderResponse:
 class BaseLLMProvider:
     name = "base"
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
         raise NotImplementedError
 
 
 class FakeLLMProvider(BaseLLMProvider):
     name = "fake"
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
         prompt = "\n".join(message.get("content", "") for message in messages)
         payload = _extract_file_context(prompt)
         text = str(payload.get("text", prompt))
@@ -74,14 +74,15 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
         url = f"{self.base_url}/chat/completions"
         body = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "response_format": {"type": "json_object"},
         }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
         request = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),

@@ -29,6 +29,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run smoke retrieval over chunks and mock vector index.")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--query", action="append", help="Query text. Can be repeated.")
+    parser.add_argument("--auto-smoke", action="store_true", help="Explicitly use auto-generated smoke queries when --query is omitted.")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()

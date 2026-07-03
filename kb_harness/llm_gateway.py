@@ -34,15 +34,17 @@ class LLMGatewayConfig:
     max_retries: int = 2
     max_calls_per_run: int = 200
     max_tokens_per_run: int = 1_000_000
+    budget_usd_limit: float | None = None
     prompt_version: str = "v0.5a-governance"
     cache_enabled: bool = True
+    json_mode: bool = True
 
 
 class LLMGateway:
     def __init__(self, workspace: str | Path, config: LLMGatewayConfig) -> None:
         self.workspace = resolve_workspace(workspace)
         self.config = config
-        self.budget = BudgetGuard(max_calls=config.max_calls_per_run, max_tokens=config.max_tokens_per_run)
+        self.budget = BudgetGuard(max_calls=config.max_calls_per_run, max_tokens=config.max_tokens_per_run, max_cost_usd=config.budget_usd_limit)
         ensure_workspace_logs(self.workspace)
         provider_name = "fake" if config.mode == "mock" else config.provider
         self.provider = build_provider(provider_name=provider_name, base_url=config.base_url, api_key=config.api_key)
@@ -58,9 +60,7 @@ class LLMGateway:
         max_calls: int | None = None,
         max_tokens: int | None = None,
     ) -> "LLMGateway":
-        config = load_gateway_config(workspace, mode=mode)
-        if provider:
-            config.provider = provider
+        config = load_gateway_config(workspace, mode=mode, provider_override=provider)
         if model:
             config.model = model
         if max_calls is not None:
@@ -105,8 +105,9 @@ class LLMGateway:
         input_tokens = estimate_tokens(prompt_text)
         output_tokens_estimate = 800
         estimated_tokens = input_tokens + output_tokens_estimate
+        estimated_cost = estimate_chat_cost(input_tokens, output_tokens_estimate)
         try:
-            self.budget.check(estimated_tokens=estimated_tokens)
+            self.budget.check(estimated_tokens=estimated_tokens, estimated_cost=estimated_cost)
         except BudgetExceededError as exc:
             self.log_call(
                 provider=self.provider.name,
@@ -136,13 +137,14 @@ class LLMGateway:
                     messages=messages,
                     temperature=self.config.temperature,
                     timeout_seconds=self.config.timeout_seconds,
+                    json_mode=self.config.json_mode,
                 )
                 raw_output_path, repaired_json_path, data = self.persist_outputs(cache_key, attempt, response.content)
                 validate_required_fields(data, required_fields)
                 if schema is not None:
                     validate_schema(data, schema)
-                self.budget.consume(estimated_tokens=input_tokens + response.output_token_estimate)
                 cost = estimate_chat_cost(input_tokens, response.output_token_estimate)
+                self.budget.consume(estimated_tokens=input_tokens + response.output_token_estimate, estimated_cost=cost)
                 self.save_cache(cache_key, data)
                 self.log_call(
                     provider=self.provider.name,
@@ -246,7 +248,7 @@ class LLMGateway:
         append_jsonl(workspace_join(self.workspace, "logs/llm_calls.jsonl"), record)
 
 
-def load_gateway_config(workspace: str | Path, *, mode: str) -> LLMGatewayConfig:
+def load_gateway_config(workspace: str | Path, *, mode: str, provider_override: str | None = None) -> LLMGatewayConfig:
     env = load_env_files([Path.cwd() / ".env", Path(workspace) / ".env"])
     workspace_config = read_json(workspace_join(workspace, "configs/llm_config.json"), default=None)
     if workspace_config is None:
@@ -259,24 +261,40 @@ def load_gateway_config(workspace: str | Path, *, mode: str) -> LLMGatewayConfig
     providers = workspace_config.get("providers", {}) if isinstance(workspace_config.get("providers"), dict) else {}
     defaults = workspace_config.get("defaults", {}) if isinstance(workspace_config.get("defaults"), dict) else {}
     gateway = workspace_config.get("gateway", {}) if isinstance(workspace_config.get("gateway"), dict) else {}
-    provider_name = str(defaults.get("provider") or gateway.get("provider") or "fake")
+    provider_name = str(provider_override or defaults.get("provider") or gateway.get("provider") or "fake")
     provider_config = providers.get(provider_name, {}) if isinstance(providers.get(provider_name), dict) else {}
     api_key_env = str(provider_config.get("api_key_env") or gateway.get("api_key_env") or "OPENAI_API_KEY")
     api_key = env.get(api_key_env) or os.environ.get(api_key_env)
 
+    model_value = (
+        provider_config.get("model")
+        or provider_config.get("default_model")
+        or defaults.get("model")
+        or defaults.get("default_model")
+        if provider_override
+        else defaults.get("model")
+        or defaults.get("default_model")
+        or provider_config.get("model")
+        or provider_config.get("default_model")
+    )
+    if not model_value:
+        model_value = "fake-kb-governor" if provider_name == "fake" else "gpt-4o-mini"
+
     return LLMGatewayConfig(
         mode=mode,
         provider=provider_name,
-        model=str(defaults.get("model") or provider_config.get("model") or ("fake-kb-governor" if provider_name == "fake" else "gpt-4o-mini")),
+        model=str(model_value),
         base_url=provider_config.get("base_url") or gateway.get("base_url"),
         api_key=api_key,
         temperature=float(defaults.get("temperature", 0.0)),
         timeout_seconds=int(defaults.get("timeout_seconds", 60)),
         max_retries=int(defaults.get("max_retries", 2)),
         max_calls_per_run=int(defaults.get("max_calls_per_run", defaults.get("max_calls_per_workspace", 200))),
-        max_tokens_per_run=int(defaults.get("max_tokens_per_run", 1_000_000)),
+        max_tokens_per_run=int(defaults.get("max_tokens_per_run", defaults.get("max_estimated_tokens_per_run", 1_000_000))),
+        budget_usd_limit=float(defaults["budget_usd_limit"]) if defaults.get("budget_usd_limit") is not None else None,
         prompt_version=str(defaults.get("prompt_version", "v0.5a-governance")),
         cache_enabled=bool(defaults.get("cache_enabled", True)),
+        json_mode=bool(defaults.get("json_mode", provider_config.get("json_mode", True))),
     )
 
 

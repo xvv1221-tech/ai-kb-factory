@@ -36,10 +36,10 @@ GOVERNANCE_LLM_SCHEMA: dict[str, Any] = {
         "category_level1": {"type": "string"},
         "category_level2": {"type": "string"},
         "summary": {"type": "string"},
-        "tags": {"type": "array", "items": {"type": "string"}},
-        "entities": {"type": "array", "items": {"type": "string"}},
-        "confidence": {"type": "number"},
-        "evidence": {"type": "array", "items": {"type": "object"}},
+        "tags": {},
+        "entities": {},
+        "confidence": {},
+        "evidence": {},
         "facts": {"type": "array"},
         "relations": {"type": "array"},
         "industry_glossary": {"type": "array"},
@@ -68,6 +68,7 @@ def main() -> int:
         str(workspace_join(workspace, "metadata/relations.jsonl")),
         str(workspace_join(workspace, "metadata/industry_glossary.jsonl")),
         str(workspace_join(workspace, "review/review_items.jsonl")),
+        str(workspace_join(workspace, "review/vision_review_items.jsonl")),
         str(workspace_join(workspace, "review/correction_rules.jsonl")),
     ]
     try:
@@ -77,6 +78,7 @@ def main() -> int:
         taxonomy = load_taxonomy(workspace)
         gateway = None
         if args.mode == "real":
+            ensure_sensitive_scans_completed(workspace)
             gateway = LLMGateway.from_workspace(
                 workspace,
                 mode="real",
@@ -147,27 +149,42 @@ def govern_workspace(
     inventory = inventory_by_file_id(workspace)
     supported_files = inventory_files(workspace, supported_only=True)
     pages_by_file = load_pages_by_file(workspace)
+    structures_by_file = load_structures_by_file(workspace)
     blocked_file_ids = load_blocked_file_ids(workspace)
     metadata: list[dict[str, Any]] = []
     facts: list[dict[str, Any]] = []
     relations: list[dict[str, Any]] = []
     glossary_terms: dict[str, dict[str, Any]] = {}
     review_items: list[dict[str, Any]] = []
+    vision_review_items: list[dict[str, Any]] = []
     correction_rules = read_jsonl(workspace_join(workspace, "review/correction_rules.jsonl"))
     warnings: list[str] = []
     errors: list[dict[str, Any]] = []
     llm_attempted = 0
     llm_skipped_sensitive = 0
+    llm_skipped_vision = 0
     llm_failed = 0
 
     for item in supported_files:
         file_id = str(item.get("file_id"))
         pages = pages_by_file.get(file_id, [])
+        structure = structures_by_file.get(file_id, {})
         if file_id in blocked_file_ids:
             llm_skipped_sensitive += 1
             record = skipped_record(item, "skipped_sensitive", "blocked sensitive hit")
             metadata.append(record)
             review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason="blocked sensitive hit", status="blocked", confidence=0.0))
+            continue
+        if structure.get("requires_vision"):
+            llm_skipped_vision += 1
+            reason = str(structure.get("vision_reason") or "requires vision review")
+            record = skipped_record(item, "skipped_requires_vision", reason)
+            record["requires_vision"] = True
+            record["vision_reason"] = reason
+            record["parse_quality_score"] = structure.get("parse_quality_score", 0.0)
+            metadata.append(record)
+            review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason=reason, status="skipped_requires_vision", confidence=0.0))
+            vision_review_items.append(vision_review_item(item, structure, reason=reason))
             continue
         if not pages:
             record = skipped_record(item, "parse_missing", "no parsed pages found")
@@ -234,17 +251,25 @@ def govern_workspace(
         warnings.append("mock governance mode: no LLM Gateway call was made")
     if llm_skipped_sensitive:
         warnings.append(f"{llm_skipped_sensitive} files skipped because of blocked sensitive hits")
+    if llm_skipped_vision:
+        warnings.append(f"{llm_skipped_vision} files skipped because they require vision/OCR review")
     if llm_failed:
         warnings.append(f"{llm_failed} files failed governance and were queued for review")
     if not supported_files:
         warnings.append("no supported files found in inventory")
+
+    sensitive_review_items = build_sensitive_review_items(workspace)
+    if sensitive_review_items:
+        warnings.append(f"{len(sensitive_review_items)} sensitive hits queued for review")
+    all_review_items = review_items + sensitive_review_items
 
     return {
         "metadata": metadata,
         "facts": facts,
         "relations": relations,
         "glossary": list(glossary_terms.values()),
-        "review_items": merge_review_items(read_jsonl(workspace_join(workspace, "review/review_items.jsonl")), review_items),
+        "review_items": merge_review_items(read_jsonl(workspace_join(workspace, "review/review_items.jsonl")), all_review_items),
+        "vision_review_items": merge_review_items(read_jsonl(workspace_join(workspace, "review/vision_review_items.jsonl")), vision_review_items),
         "correction_rules": correction_rules,
         "warnings": warnings,
         "errors": errors,
@@ -252,9 +277,10 @@ def govern_workspace(
             "files_seen": len(supported_files),
             "files_governed": sum(1 for item in metadata if item.get("governance_status") == "governed"),
             "files_skipped_sensitive": llm_skipped_sensitive,
+            "files_skipped_requires_vision": llm_skipped_vision,
             "files_llm_failed": llm_failed,
             "llm_attempted": llm_attempted,
-            "review_items": len(review_items),
+            "review_items": len(all_review_items),
             "mode": mode,
         },
     }
@@ -268,6 +294,15 @@ def load_pages_by_file(workspace: Path) -> dict[str, list[dict[str, Any]]]:
     return pages_by_file
 
 
+def load_structures_by_file(workspace: Path) -> dict[str, dict[str, Any]]:
+    structures: dict[str, dict[str, Any]] = {}
+    for path in sorted(workspace_join(workspace, "parsed/structures").glob("*.json")):
+        data = read_json(path, default={}) or {}
+        if isinstance(data, dict) and data.get("file_id"):
+            structures[str(data["file_id"])] = data
+    return structures
+
+
 def load_blocked_file_ids(workspace: Path) -> set[str]:
     blocked = set()
     for relative_path in ["review/sensitive_prescan_hits.jsonl", "review/sensitive_text_hits.jsonl"]:
@@ -275,6 +310,46 @@ def load_blocked_file_ids(workspace: Path) -> set[str]:
             if hit.get("severity") == "blocked" or hit.get("action") == "block":
                 blocked.add(str(hit.get("file_id")))
     return blocked
+
+
+def ensure_sensitive_scans_completed(workspace: Path) -> None:
+    missing = []
+    for relative_path in ["review/sensitive_prescan_hits.jsonl", "review/sensitive_text_hits.jsonl"]:
+        path = workspace_join(workspace, relative_path)
+        if not path.exists():
+            missing.append(relative_path)
+    runs = read_jsonl(workspace_join(workspace, "logs/tool_runs.jsonl"))
+    sensitive_modes = {
+        run.get("metrics", {}).get("mode")
+        for run in runs
+        if run.get("tool_name") == "sensitive_content_scan.py" and run.get("status") in {"success", "success_with_warnings"}
+    }
+    if "prescan" not in sensitive_modes:
+        missing.append("sensitive_content_scan.py --mode prescan")
+    if "parsed_text" not in sensitive_modes:
+        missing.append("sensitive_content_scan.py --mode parsed_text")
+    if missing:
+        raise LLMGatewayError(f"real governance requires sensitive scan outputs before LLM calls: {', '.join(missing)}")
+
+
+def build_sensitive_review_items(workspace: Path) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for relative_path in ["review/sensitive_prescan_hits.jsonl", "review/sensitive_text_hits.jsonl"]:
+        for hit in read_jsonl(workspace_join(workspace, relative_path)):
+            file_id = str(hit.get("file_id"))
+            if not file_id or file_id == "None":
+                continue
+            is_blocked = hit.get("severity") == "blocked" or hit.get("action") == "block"
+            items.append(
+                review_item(
+                    file_id=file_id,
+                    source_file=hit.get("source_file"),
+                    reason=f"sensitive:{hit.get('location', 'unknown')}:{hit.get('hit_type', hit.get('pattern_id', 'unknown'))}",
+                    status="blocked" if is_blocked else "pending",
+                    confidence=0.0,
+                )
+            )
+    return items
 
 
 def build_payload(item: dict[str, Any], pages: list[dict[str, Any]], text: str, *, taxonomy: dict[str, Any]) -> dict[str, Any]:
@@ -340,6 +415,17 @@ def local_governance(payload: dict[str, Any]) -> dict[str, Any]:
 def governance_record_from_llm(item: dict[str, Any], pages: list[dict[str, Any]], data: dict[str, Any], *, mode: str) -> dict[str, Any]:
     category_level1 = data.get("category_level1") or data.get("category") or "其他资料"
     category_level2 = data.get("category_level2") or "未分类"
+    confidence = normalize_confidence(data.get("confidence"))
+    summary = str(data.get("summary") or "")
+    facts = normalize_record_list(data.get("facts"))
+    if not facts and summary:
+        facts = [
+            {
+                "statement": summary,
+                "confidence": confidence,
+                "source_ref": f"{item.get('file_id')}:page:{pages[0].get('page_no', 1)}",
+            }
+        ]
     return {
         "file_id": item.get("file_id"),
         "source_file": item.get("source_path") or pages[0].get("source_file"),
@@ -347,20 +433,103 @@ def governance_record_from_llm(item: dict[str, Any], pages: list[dict[str, Any]]
         "category": category_level1,
         "category_level1": category_level1,
         "category_level2": category_level2,
-        "summary": data.get("summary", ""),
-        "tags": data.get("tags", []) if isinstance(data.get("tags"), list) else [],
-        "entities": data.get("entities", []) if isinstance(data.get("entities"), list) else [],
-        "confidence": float(data.get("confidence", 0) or 0),
-        "evidence": data.get("evidence", []) if isinstance(data.get("evidence"), list) else [],
+        "summary": summary,
+        "tags": normalize_string_list(data.get("tags")),
+        "entities": normalize_string_list(data.get("entities")),
+        "confidence": confidence,
+        "evidence": normalize_evidence(data.get("evidence"), default_page=pages[0].get("page_no", 1)),
         "need_human_review": False,
         "governance_mode": mode,
         "governance_status": "governed",
-        "facts": data.get("facts", []) if isinstance(data.get("facts"), list) else [],
-        "relations": data.get("relations", []) if isinstance(data.get("relations"), list) else [],
-        "glossary": data.get("glossary", []) if isinstance(data.get("glossary"), list) else [],
-        "high_value_extractions": data.get("high_value_extractions", []) if isinstance(data.get("high_value_extractions"), list) else [],
+        "facts": facts,
+        "relations": normalize_record_list(data.get("relations")),
+        "glossary": normalize_record_list(data.get("glossary") or data.get("industry_glossary")),
+        "high_value_extractions": normalize_record_list(data.get("high_value_extractions") or data.get("issues")),
         "generated_at": utc_now(),
     }
+
+
+def normalize_string_list(value: Any) -> list[str]:
+    items: list[Any]
+    if isinstance(value, list):
+        items = value
+    elif isinstance(value, str):
+        items = re.split(r"[,，;；、\n]+", value)
+    elif isinstance(value, dict):
+        items = list(value.values())
+    else:
+        items = []
+
+    normalized: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            text = str(item.get("name") or item.get("entity") or item.get("term") or item.get("value") or item.get("text") or "").strip()
+        else:
+            text = str(item).strip() if item is not None else ""
+        if text and text not in normalized:
+            normalized.append(text[:120])
+    return normalized
+
+
+def normalize_evidence(value: Any, *, default_page: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        source_items = value
+    elif value:
+        source_items = [value]
+    else:
+        source_items = []
+
+    evidence: list[dict[str, Any]] = []
+    for item in source_items:
+        if isinstance(item, dict):
+            snippet = str(item.get("snippet") or item.get("evidence") or item.get("text") or item.get("quote") or "").strip()
+            page_no = item.get("page_no") or item.get("page") or default_page
+            record = dict(item)
+            record["page_no"] = page_no
+            record["snippet"] = snippet or json.dumps(item, ensure_ascii=False)[:300]
+        else:
+            record = {"page_no": default_page, "snippet": str(item).strip()[:300]}
+        if record.get("snippet"):
+            evidence.append(record)
+    return evidence
+
+
+def normalize_confidence(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if text.endswith("%"):
+            text = text[:-1].strip()
+            scale = 100.0
+        else:
+            scale = 1.0
+        match = re.search(r"\d+(?:\.\d+)?", text)
+        if match:
+            number = float(match.group(0)) / scale
+        elif text in {"高", "high"}:
+            number = 0.85
+        elif text in {"中", "medium"}:
+            number = 0.6
+        elif text in {"低", "low"}:
+            number = 0.3
+        else:
+            return 0.0
+    if number > 1 and number <= 100:
+        number = number / 100.0
+    return max(0.0, min(1.0, number))
+
+
+def normalize_record_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        return [value]
+    return []
 
 
 def skipped_record(item: dict[str, Any], status: str, reason: str) -> dict[str, Any]:
@@ -377,6 +546,9 @@ def skipped_record(item: dict[str, Any], status: str, reason: str) -> dict[str, 
         "confidence": 0.0,
         "evidence": [],
         "need_human_review": True,
+        "requires_vision": False,
+        "vision_reason": "",
+        "parse_quality_score": 0.0,
         "governance_mode": "none",
         "governance_status": status,
         "skip_reason": reason,
@@ -456,6 +628,21 @@ def review_item(*, file_id: str, source_file: Any, reason: str, status: str, con
     }
 
 
+def vision_review_item(item: dict[str, Any], structure: dict[str, Any], *, reason: str) -> dict[str, Any]:
+    return {
+        "review_id": f"vision_{item.get('file_id')}",
+        "file_id": item.get("file_id"),
+        "source_ref": item.get("source_path"),
+        "source_file": item.get("source_path"),
+        "reason": reason,
+        "status": "skipped_requires_vision",
+        "requires_vision": True,
+        "vision_reason": reason,
+        "parse_quality_score": structure.get("parse_quality_score", 0.0),
+        "created_at": utc_now(),
+    }
+
+
 def merge_review_items(existing: list[dict[str, Any]], new_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged = {item.get("review_id"): item for item in existing if item.get("review_id")}
     for item in new_items:
@@ -469,6 +656,7 @@ def write_outputs(workspace: Path, bundle: dict[str, Any]) -> None:
     write_jsonl(workspace_join(workspace, "metadata/relations.jsonl"), bundle["relations"])
     write_jsonl(workspace_join(workspace, "metadata/industry_glossary.jsonl"), bundle["glossary"])
     write_jsonl(workspace_join(workspace, "review/review_items.jsonl"), bundle["review_items"])
+    write_jsonl(workspace_join(workspace, "review/vision_review_items.jsonl"), bundle["vision_review_items"])
     write_jsonl(workspace_join(workspace, "review/correction_rules.jsonl"), bundle["correction_rules"])
 
 

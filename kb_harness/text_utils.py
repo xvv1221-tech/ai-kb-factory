@@ -57,6 +57,22 @@ def simple_summary(text: str, *, max_chars: int = 160) -> str:
     return compact[: max_chars - 1].rstrip() + "..."
 
 
+def redact_sensitive_text(text: str, *, max_chars: int | None = None) -> str:
+    redacted = str(text)
+    patterns = [
+        r"(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)",
+        r"(?<!\d)1[3-9]\d{9}(?!\d)",
+        r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",
+        r"(?:¥|￥|RMB|CNY)?\s?\d+(?:\.\d+)?\s?(?:万元|元|万|million|M)",
+    ]
+    for pattern in patterns:
+        redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(r"\s+", " ", redacted).strip()
+    if max_chars is not None:
+        redacted = simple_summary(redacted, max_chars=max_chars)
+    return redacted
+
+
 def _mask_keep_edges(value: str, prefix: int, suffix: int) -> str:
     if len(value) <= prefix + suffix:
         return "*" * len(value)

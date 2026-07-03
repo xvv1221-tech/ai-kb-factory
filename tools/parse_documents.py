@@ -24,6 +24,8 @@ from kb_harness.tool_result import build_tool_result, utc_now
 
 TOOL_NAME = "parse_documents.py"
 STAGE_ID = "stage_3_parse"
+VISION_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".tif"}
+DRAWING_HINTS = ("图纸", "drawing", "cad", "blueprint", "工程图")
 
 
 def main() -> int:
@@ -152,8 +154,15 @@ def parse_one(item: dict[str, Any]) -> dict[str, Any]:
         pages, tables, parser = parse_pdf(path, item)
     elif extension == ".pptx":
         pages, tables, parser = parse_pptx(path, item)
+    elif extension in VISION_EXTENSIONS:
+        pages, tables, parser = parse_image_placeholder(path, item)
     else:
         raise ValueError(f"unsupported extension: {extension}")
+    quality = assess_parse_quality(item, pages)
+    for page in pages:
+        page["requires_vision"] = quality["requires_vision"]
+        page["vision_reason"] = quality["vision_reason"]
+        page["parse_quality_score"] = quality["parse_quality_score"]
     structure = {
         "file_id": item.get("file_id"),
         "source_file": item.get("source_path"),
@@ -162,8 +171,13 @@ def parse_one(item: dict[str, Any]) -> dict[str, Any]:
         "parse_status": "parsed",
         "pages_count": len(pages),
         "tables_count": len(tables),
+        "requires_vision": quality["requires_vision"],
+        "vision_reason": quality["vision_reason"],
+        "parse_quality_score": quality["parse_quality_score"],
         "parsed_at": utc_now(),
     }
+    if quality["requires_vision"]:
+        structure["parse_status"] = "requires_vision"
     return {"file_id": item["file_id"], "pages": pages, "tables": tables, "structure": structure}
 
 
@@ -254,6 +268,41 @@ def parse_pptx(path: Path, item: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     except Exception:
         text = extract_pptx_text_with_zip(path)
         return [{**base_record(item, parser="pptx-zip-fallback"), "page_no": 1, "text": text}], [], "pptx-zip-fallback"
+
+
+def parse_image_placeholder(path: Path, item: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    record = {
+        **base_record(item, parser="vision-placeholder", parse_status="requires_vision"),
+        "page_no": 1,
+        "text": "",
+        "image_path": str(path),
+    }
+    return [record], [], "vision-placeholder"
+
+
+def assess_parse_quality(item: dict[str, Any], pages: list[dict[str, Any]]) -> dict[str, Any]:
+    extension = str(item.get("extension", "")).lower()
+    file_name = str(item.get("file_name") or item.get("relative_path") or "").lower()
+    text = "\n".join(str(page.get("text", "")) for page in pages).strip()
+    reasons: list[str] = []
+    if extension in VISION_EXTENSIONS:
+        reasons.append("image file requires vision/OCR review")
+    if any(hint in file_name for hint in DRAWING_HINTS):
+        reasons.append("filename suggests drawing or blueprint")
+    if extension == ".pdf" and len(text) < 30:
+        reasons.append("PDF parsed text is empty or too short; possible scanned document")
+    if not text and extension not in VISION_EXTENSIONS:
+        reasons.append("OCR is not enabled and parsed text is empty")
+    score = min(1.0, round(0.5 + len(text) / 600, 4)) if text else 0.0
+    if score < 0.2 and extension in {".pdf", ".pptx"}:
+        reasons.append("parse quality score below threshold")
+    # Preserve text files and Office tables with short but valid content.
+    requires_vision = bool(reasons)
+    return {
+        "requires_vision": requires_vision,
+        "vision_reason": "; ".join(dict.fromkeys(reasons)),
+        "parse_quality_score": score,
+    }
 
 
 def extract_docx_text_with_zip(path: Path) -> str:

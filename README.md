@@ -6,8 +6,8 @@ Agent 层由 Hermes 负责编排，本仓库只提供 Runtime 无关的确定性
 ## 当前范围
 
 - 初始化 Python 项目结构、Workspace Template、Tool Result 协议、Stage Contract 和核心 JSON Schemas。
-- 实现 v0.5a 最小可运行建库闭环：扫描、成本估算、敏感扫描、解析、mock 治理、去重、chunk、mock 向量索引、baseline smoke、Wiki Seed、报告。
-- `govern_documents.py` 当前只实现 `--mode mock`；真实 LLM Gateway 调用保留接口但默认阻断。
+- 实现 v0.5a 最小可运行建库闭环：扫描、成本估算、敏感扫描、解析、mock/real 治理、去重、chunk、mock/real embedding、baseline smoke、Wiki Seed、报告。
+- `govern_documents.py` 支持 `--mode mock`、`--mode real --provider fake` 和 OpenAI-compatible provider；真实外部 API 需要本地 `.env` 和 config。
 
 ## 核心约束
 
@@ -18,7 +18,7 @@ Agent 层由 Hermes 负责编排，本仓库只提供 Runtime 无关的确定性
 - `failed` / `blocked` 必须包含 `error_code`，并写入 `workspace/logs/errors.jsonl`。
 - 所有工具支持 `--dry-run`。
 - 工具只写入 workspace 内部路径。
-- 本轮不实现 LLM 调用，只预留 Gateway 配置接口。
+- 所有模型调用必须经过 LLM Gateway；blocked sensitive 和 requires_vision 文件不进入文本 LLM。
 - 不实现 Web UI、Streamlit、FastAPI 或 Agent Runtime。
 
 ## 快速开始
@@ -114,18 +114,50 @@ python3 tools/generate_wiki_seed.py --workspace ./kb_workspace/my_project
 python3 tools/generate_build_report.py --workspace ./kb_workspace/my_project
 ```
 
-### Real API 模式
+## v0.5a Real API Smoke
+
+`v0.5a-gateway-mock.1` 已完成 CLI Tool Harness、LLM Gateway、Embedding Gateway、Fake Provider E2E、stage verification、Wiki Seed 和报告生成。`v0.5a-real-api-smoke.1` 要验证的是：10-20 个非敏感真实文件在真实 LLM API 下能否完成分类、摘要、标签、实体抽取、review queue、成本日志、敏感阻断和报告输出。
+
+当前多模态只做预留：`vision_enabled=false`，解析阶段会标记 `requires_vision` 并写入 `review/vision_review_items.jsonl`，但不会调用 vision API、OCR、CAD 或图纸解析。
+
+### 配置 `.env`
 
 复制配置和环境变量：
 
 ```bash
 cp .env.example .env
-# 编辑 .env，填写 OPENAI_API_KEY
+# 编辑 .env，只填写本地真实 key；不要提交 .env
+DEEPSEEK_API_KEY=
+OPENAI_API_KEY=
+EMBEDDING_API_KEY=
 cp configs/llm_config.example.json configs/llm_config.json
 cp configs/embedding_config.example.json configs/embedding_config.json
 ```
 
-把 `configs/llm_config.json` 的 defaults 改成真实 provider，例如：
+### DeepSeek / OpenAI-compatible 文本治理
+
+DeepSeek 适合作为文本治理 API：分类、摘要、标签、实体抽取、问题/原因/措施抽取和报告生成；不要把 DeepSeek 当多模态 API 使用。
+
+把 `configs/llm_config.json` 的 defaults 改成真实 provider，例如 DeepSeek：
+
+```json
+{
+  "defaults": {
+    "provider": "deepseek",
+    "model": "deepseek-v4-flash",
+    "reasoning_model": "deepseek-v4-pro",
+    "json_mode": true,
+    "max_retries": 2,
+    "timeout_seconds": 60,
+    "max_calls_per_run": 20,
+    "max_estimated_tokens_per_run": 200000,
+    "budget_usd_limit": 5.0,
+    "vision_enabled": false
+  }
+}
+```
+
+或 OpenAI-compatible：
 
 ```json
 {
@@ -136,23 +168,76 @@ cp configs/embedding_config.example.json configs/embedding_config.json
 }
 ```
 
-运行真实治理：
+### 配置 embedding API
+
+`configs/embedding_config.example.json` 支持 `openai_compatible` 和 `deepseek` provider 示例。真实 embedding 缺少 key 或调用失败时会 fallback 到 mock，并在 `indexes/vector_manifest.json`、`reports/build_report.md` 和 `reports/real_api_validation_report.md` 标记 `fallback_used=true`。
+
+### Fake Gateway 复跑
+
+Fake Gateway 不需要 API key，适合检查脚本和 stage verification：
+
+```bash
+scripts/run_v05a_real_api_smoke.sh \
+  --source-path ./examples/sample_docs \
+  --workspace ./kb_workspace/fake_gateway_smoke \
+  --provider fake \
+  --max-files 20 \
+  --yes
+```
+
+### 真实 API smoke
+
+```bash
+scripts/run_v05a_real_api_smoke.sh \
+  --source-path /path/to/non_sensitive_real_docs \
+  --workspace ./kb_workspace/real_api_smoke_001 \
+  --provider deepseek \
+  --max-files 20
+```
+
+脚本流程：`workspace_init -> scan --max-files -> estimate -> sensitive prescan -> parse -> sensitive text scan -> govern real -> duplicate -> chunk -> vector real -> baseline --auto-smoke -> wiki -> report -> verify stage_0..stage_10 -> refresh report`。
+
+如果预计成本超过阈值，脚本会暂停并要求确认；非交互环境可在人工确认后加 `--yes`。如果文本 LLM provider 不是 `fake` 且缺少 API key/base_url，脚本会直接退出。Embedding key 缺失可以 fallback mock，但报告必须显示 fallback。
+
+### 准备真实资料
+
+- 只放 10-20 个非敏感文件。
+- 不要放真实个人身份信息、客户合同、报价、财务、薪资或商业秘密。
+- 建议先选 txt/md/docx/xlsx/pdf 的小文件；扫描件、图片和图纸会进入 `requires_vision` 队列，不会进入文本 LLM。
+- 脚本不会修改 `source_path` 下的原始文件。
+
+### 不要提交的输出
+
+- `.env`
+- `kb_workspace/`、`*_workspace/`、真实 workspace 输出
+- `logs/`、`.cache/`、`indexes/vector/`、`parsed/`、`chunks/`、`metadata/`、`reports/`、`retrieval/`、`evals/` 的真实运行结果
+
+查看 validation report：
+
+```bash
+open ./kb_workspace/real_api_smoke_001/reports/real_api_validation_report.md
+```
+
+### Hermes 接管判断
+
+可以让 Hermes Agent 接管编排/复核的最低条件：
+
+- `reports/real_api_validation_report.md` 已生成。
+- `stage_0` 到 `stage_10` 均为 `passed` 或 `passed_with_warnings`。
+- `blocked sensitive`、`llm_failed`、`requires_vision` 的处理边界清楚。
+- `logs/llm_calls.jsonl` 有真实 LLM 调用记录，且预算未超限。
+- 如果 `embedding fallback_used=true`，只说明文本治理可验收，真实 embedding 检索仍未验证。
+
+### 单步 Real API 模式
+
+如果不使用脚本，也可以手动运行真实治理：
 
 ```bash
 python3 tools/govern_documents.py \
   --workspace ./kb_workspace/my_project \
   --mode real \
-  --provider openai_compatible \
+  --provider deepseek \
   --task all
-```
-
-真实 embedding：
-
-```bash
-python3 tools/build_vector_index.py \
-  --workspace ./kb_workspace/my_project \
-  --mode real \
-  --provider openai_compatible
 ```
 
 说明：

@@ -11,7 +11,7 @@ from typing import Any
 from kb_harness.io_utils import read_json
 from kb_harness.path_utils import workspace_join
 
-SUPPORTED_EXTENSIONS = {".docx", ".pdf", ".xlsx", ".txt", ".md", ".pptx"}
+SUPPORTED_EXTENSIONS = {".docx", ".pdf", ".xlsx", ".txt", ".md", ".pptx", ".png", ".jpg", ".jpeg", ".tiff", ".tif"}
 
 
 def normalize_extension(value: str) -> str:

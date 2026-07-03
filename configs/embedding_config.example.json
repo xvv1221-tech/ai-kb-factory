@@ -7,14 +7,26 @@
     "openai_compatible": {
       "type": "openai_compatible",
       "base_url": "https://api.openai.com/v1",
-      "api_key_env": "OPENAI_API_KEY",
-      "model": "text-embedding-3-small"
+      "api_key_env": "EMBEDDING_API_KEY",
+      "model": "text-embedding-3-small",
+      "default_model": "text-embedding-3-small"
+    },
+    "deepseek": {
+      "type": "openai_compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "model": "deepseek-embedding",
+      "default_model": "deepseek-embedding"
     }
   },
   "defaults": {
     "provider": "fake",
     "model": "fake-embedding",
+    "default_model": "fake-embedding",
     "dimensions": null,
-    "batch_size": 32
+    "batch_size": 32,
+    "timeout_seconds": 60,
+    "max_retries": 2,
+    "budget_usd_limit": 2.0
   }
 }

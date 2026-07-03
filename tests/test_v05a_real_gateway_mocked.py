@@ -7,10 +7,40 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tools.govern_documents import governance_record_from_llm
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class V05ARealGatewayMockedTest(unittest.TestCase):
+    def test_governance_record_normalizes_common_deepseek_shapes(self) -> None:
+        item = {
+            "file_id": "file_demo",
+            "source_path": "/tmp/demo.md",
+            "relative_path": "demo.md",
+        }
+        pages = [{"page_no": 3, "source_file": "/tmp/demo.md"}]
+        data = {
+            "category_level1": "项目资料",
+            "category_level2": "智能体部署方案",
+            "summary": "介绍智能体部署方案。",
+            "tags": "智能体、部署, DeepSeek",
+            "entities": [{"name": "DeepSeek", "type": "模型"}, {"entity": "Accio Work", "type": "产品"}],
+            "confidence": "95%",
+            "evidence": "文档说明了安装、配置和集成步骤。",
+            "issues": {"statement": "需要补充安全配置说明", "confidence": "0.8"},
+        }
+
+        record = governance_record_from_llm(item, pages, data, mode="real_gateway")
+
+        self.assertEqual(record["tags"], ["智能体", "部署", "DeepSeek"])
+        self.assertEqual(record["entities"], ["DeepSeek", "Accio Work"])
+        self.assertEqual(record["confidence"], 0.95)
+        self.assertEqual(record["evidence"][0]["page_no"], 3)
+        self.assertIn("安装", record["evidence"][0]["snippet"])
+        self.assertEqual(record["facts"][0]["statement"], "介绍智能体部署方案。")
+        self.assertEqual(record["high_value_extractions"][0]["statement"], "需要补充安全配置说明")
+
     def test_fake_gateway_full_flow_and_stage_verification(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             tmp_path = Path(temp_dir)

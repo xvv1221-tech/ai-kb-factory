@@ -18,6 +18,7 @@ from kb_harness.inventory_utils import files_by_type, load_inventory
 from kb_harness.io_utils import read_json, read_jsonl, write_json, write_jsonl
 from kb_harness.log_utils import safe_log_tool_result
 from kb_harness.path_utils import resolve_workspace, workspace_join
+from kb_harness.text_utils import redact_sensitive_text
 from kb_harness.tool_result import build_tool_result, utc_now
 
 TOOL_NAME = "generate_build_report.py"
@@ -36,6 +37,7 @@ def main() -> int:
         str(workspace_join(workspace, "reports/build_report.md")),
         str(workspace_join(workspace, "reports/cost_report.md")),
         str(workspace_join(workspace, "reports/quality_report.md")),
+        str(workspace_join(workspace, "reports/real_api_validation_report.md")),
         str(workspace_join(workspace, "review/taxonomy_accuracy.json")),
         str(workspace_join(workspace, "evals/golden_questions.jsonl")),
     ]
@@ -101,6 +103,7 @@ def collect(workspace: Path) -> dict[str, Any]:
     cost = read_json(workspace_join(workspace, "cost_estimate.json"), default={}) or {}
     metadata = read_jsonl(workspace_join(workspace, "metadata/file_metadata.jsonl"))
     review_items = read_jsonl(workspace_join(workspace, "review/review_items.jsonl"))
+    vision_review_items = read_jsonl(workspace_join(workspace, "review/vision_review_items.jsonl"))
     duplicates = read_jsonl(workspace_join(workspace, "review/duplicate_report.jsonl"))
     prescan_hits = read_jsonl(workspace_join(workspace, "review/sensitive_prescan_hits.jsonl"))
     text_hits = read_jsonl(workspace_join(workspace, "review/sensitive_text_hits.jsonl"))
@@ -109,9 +112,13 @@ def collect(workspace: Path) -> dict[str, Any]:
     chunks = read_jsonl(workspace_join(workspace, "chunks/chunks.jsonl"))
     vector_manifest = read_json(workspace_join(workspace, "indexes/vector_manifest.json"), default={}) or {}
     llm_calls = read_jsonl(workspace_join(workspace, "logs/llm_calls.jsonl"))
+    tool_runs = read_jsonl(workspace_join(workspace, "logs/tool_runs.jsonl"))
+    facts = read_jsonl(workspace_join(workspace, "metadata/extracted_facts.jsonl"))
+    workspace_meta = read_json(workspace_join(workspace, "workspace_meta.json"), default={}) or {}
     structures = [read_json(path, default={}) for path in sorted(workspace_join(workspace, "parsed/structures").glob("*.json"))]
     files = inventory.get("files", [])
     parsed_count = sum(1 for item in structures if item.get("parse_status") == "parsed")
+    requires_vision_count = sum(1 for item in structures if item.get("requires_vision"))
     category_counter = Counter(item.get("category", "unknown") for item in metadata)
     pending_review = [item for item in review_items if item.get("status") in {None, "pending"}]
     blocked_review = [item for item in review_items if item.get("status") == "blocked"]
@@ -128,6 +135,7 @@ def collect(workspace: Path) -> dict[str, Any]:
         "cost": cost,
         "metadata": metadata,
         "review_items": review_items,
+        "vision_review_items": vision_review_items,
         "duplicates": duplicates,
         "sensitive_hits": prescan_hits + text_hits,
         "baseline": baseline,
@@ -135,7 +143,11 @@ def collect(workspace: Path) -> dict[str, Any]:
         "chunks": chunks,
         "vector_manifest": vector_manifest,
         "llm_calls": llm_calls,
+        "tool_runs": tool_runs,
+        "facts": facts,
+        "workspace_meta": workspace_meta,
         "structures": structures,
+        "requires_vision_count": requires_vision_count,
         "category_counter": category_counter,
         "pending_review": pending_review,
         "blocked_review": blocked_review,
@@ -159,6 +171,8 @@ def collect(workspace: Path) -> dict[str, Any]:
             "sensitive_hits": len(prescan_hits) + len(text_hits),
             "pending_review_items": len(pending_review),
             "blocked_review_items": len(blocked_review),
+            "vision_review_items": len(vision_review_items),
+            "requires_vision_files": requires_vision_count,
             "chunks": len(chunks),
             "baseline_queries": len(baseline),
             "llm_calls": len(llm_calls),
@@ -170,10 +184,12 @@ def render_reports(bundle: dict[str, Any]) -> dict[str, str]:
     build_report = render_build_report(bundle)
     cost_report = render_cost_report(bundle)
     quality_report = render_quality_report(bundle)
+    real_api_validation_report = render_real_api_validation_report(bundle)
     return {
         "reports/build_report.md": build_report,
         "reports/cost_report.md": cost_report,
         "reports/quality_report.md": quality_report,
+        "reports/real_api_validation_report.md": real_api_validation_report,
     }
 
 
@@ -247,11 +263,13 @@ def render_build_report(bundle: dict[str, Any]) -> str:
             "",
             f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
             f"- Blocked sensitive hits: {len(bundle['blocked_sensitive'])}",
+            f"- Requires vision review: {bundle['requires_vision_count']}",
             "",
             "## Pending Review",
             "",
             f"- Pending review items: {len(bundle['pending_review'])}",
             f"- Blocked review items: {len(bundle['blocked_review'])}",
+            f"- Vision review items: {len(bundle['vision_review_items'])}",
             "",
             "## Chunk 和索引情况",
             "",
@@ -339,11 +357,13 @@ def render_quality_report(bundle: dict[str, Any]) -> str:
         "",
         f"- Sensitive hits: {len(bundle['sensitive_hits'])}",
         f"- Blocked sensitive hits: {len(bundle['blocked_sensitive'])}",
+        f"- Requires vision review: {bundle['requires_vision_count']}",
         "",
         "## Review 状态",
         "",
         f"- Pending: {len(bundle['pending_review'])}",
         f"- Blocked: {len(bundle['blocked_review'])}",
+        f"- Vision review: {len(bundle['vision_review_items'])}",
         "",
         "## Baseline",
         "",
@@ -352,6 +372,142 @@ def render_quality_report(bundle: dict[str, Any]) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def render_real_api_validation_report(bundle: dict[str, Any]) -> str:
+    metrics = bundle["metrics"]
+    metadata = bundle["metadata"]
+    llm_calls = bundle["llm_calls"]
+    files = bundle["files"]
+    tool_runs = bundle["tool_runs"]
+    structures = bundle["structures"]
+    facts = bundle["facts"]
+    governed = [item for item in metadata if item.get("governance_status") == "governed"]
+    skipped_sensitive = [item for item in metadata if item.get("governance_status") == "skipped_sensitive"]
+    llm_failed = [item for item in metadata if item.get("governance_status") == "llm_failed"]
+    parse_success_rate = round(metrics["parsed_files"] / len(files), 4) if files else 0
+    governance_modes = Counter(item.get("governance_mode", "unknown") for item in metadata)
+    token_estimate = sum(int(item.get("input_token_estimate", 0) or 0) + int(item.get("output_token_estimate", 0) or 0) for item in llm_calls)
+    cost_estimate = round(sum(float(item.get("cost_estimate", 0) or 0) for item in llm_calls), 6)
+    verification_summary = stage_verification_summary(tool_runs)
+    failure_reasons = main_failure_reasons(bundle)
+    hermes_ready = can_handoff_to_hermes(bundle, verification_summary)
+    started_at = tool_runs[0].get("started_at") if tool_runs else ""
+    ended_at = tool_runs[-1].get("ended_at") if tool_runs else utc_now()
+    run_id = tool_runs[-1].get("run_id") if tool_runs else bundle["workspace_meta"].get("workspace_id", "unknown")
+    source_path = bundle["inventory"].get("source_path") or bundle["workspace_meta"].get("source_path", "")
+
+    lines = [
+        "# Real API Validation Report",
+        "",
+        f"- run_id: `{run_id}`",
+        f"- source_path: `{source_path}`",
+        f"- workspace: `{bundle['workspace']}`",
+        f"- started_at: {started_at}",
+        f"- ended_at: {ended_at}",
+        "",
+        "## 文件与解析",
+        "",
+        f"- 文件数量: {len(files)}",
+        f"- 文件类型分布: `{json.dumps(files_by_type(files), ensure_ascii=False)}`",
+        f"- 解析成功率: {parse_success_rate}",
+        f"- requires_vision 数量: {bundle['requires_vision_count']}",
+        "",
+        "## LLM 治理",
+        "",
+        f"- LLM 治理成功数: {len(governed)}",
+        f"- skipped_sensitive 数量: {len(skipped_sensitive)}",
+        f"- blocked sensitive 数量: {len(bundle['blocked_sensitive'])}",
+        f"- llm_failed 数量: {len(llm_failed)}",
+        f"- pending review 数量: {len(bundle['pending_review'])}",
+        f"- 分类分布: `{json.dumps(dict(bundle['category_counter']), ensure_ascii=False)}`",
+        f"- Governance modes: `{json.dumps(dict(governance_modes), ensure_ascii=False)}`",
+        "",
+        "## 脱敏样例",
+        "",
+        "### 摘要样例",
+        *sample_lines([item.get("summary", "") for item in governed], max_items=3),
+        "",
+        "### 标签样例",
+        *sample_lines([", ".join(str(tag) for tag in item.get("tags", [])[:5]) for item in governed], max_items=3),
+        "",
+        "### 实体抽取样例",
+        *sample_lines([", ".join(str(entity) for entity in item.get("entities", [])[:5]) for item in governed], max_items=3),
+        "",
+        "### Extracted facts 样例",
+        *sample_lines([item.get("statement", "") for item in facts], max_items=3),
+        "",
+        "## API 与成本",
+        "",
+        f"- LLM 调用次数: {len(llm_calls)}",
+        f"- token 估算: {token_estimate}",
+        f"- cost 估算: {cost_estimate}",
+        f"- embedding 模式: {bundle['vector_manifest'].get('embedding_mode', 'unknown')}",
+        f"- embedding fallback_used: {bundle['vector_manifest'].get('fallback_used', False)}",
+        "",
+        "## Stage Verification 汇总",
+        "",
+        *stage_lines(verification_summary),
+        "",
+        "## Hermes 接管判断",
+        "",
+        f"- 当前是否可以让 Hermes Agent 接管: {'是，适合接管编排/复核' if hermes_ready else '否，需先处理阻断项或真实 API 配置'}",
+        "",
+        "## 主要失败原因",
+        "",
+        *(failure_reasons or ["- None"]),
+        "",
+        "## 下一步建议",
+        "",
+        "- 用 10-20 个非敏感真实文件先跑一次 real API smoke。",
+        "- 若 blocked sensitive、requires_vision 或 llm_failed 非零，先清理 review queue。",
+        "- embedding fallback_used=true 时，说明向量侧仍未验证真实 embedding。",
+        "- Hermes 适合作为编排和复核层接管，不应替代 deterministic CLI 批处理边界。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def sample_lines(values: list[Any], *, max_items: int) -> list[str]:
+    samples = [redact_sensitive_text(str(value), max_chars=180) for value in values if str(value).strip()]
+    return [f"- {sample}" for sample in samples[:max_items]] or ["- None"]
+
+
+def stage_verification_summary(tool_runs: list[dict[str, Any]]) -> dict[str, str]:
+    summary: dict[str, str] = {}
+    for run in tool_runs:
+        if run.get("tool_name") != "verify_stage_outputs.py":
+            continue
+        stage_id = str(run.get("stage_id"))
+        verification = run.get("verification") or run.get("extra", {}).get("verification", {})
+        status = verification.get("verification_status") or run.get("status")
+        summary[stage_id] = str(status)
+    return summary
+
+
+def stage_lines(summary: dict[str, str]) -> list[str]:
+    if not summary:
+        return ["- 尚未记录 stage verification。"]
+    return [f"- {stage_id}: {status}" for stage_id, status in sorted(summary.items())]
+
+
+def main_failure_reasons(bundle: dict[str, Any]) -> list[str]:
+    reasons = []
+    for item in bundle["metadata"]:
+        status = item.get("governance_status")
+        if status in {"llm_failed", "parse_missing", "skipped_requires_vision", "skipped_sensitive"}:
+            reasons.append(f"- {item.get('file_id')}: {status} {redact_sensitive_text(str(item.get('skip_reason', '')), max_chars=120)}")
+    return reasons[:10]
+
+
+def can_handoff_to_hermes(bundle: dict[str, Any], verification_summary: dict[str, str]) -> bool:
+    if bundle["blocked_sensitive"] or bundle["requires_vision_count"]:
+        return False
+    if any(item.get("governance_status") == "llm_failed" for item in bundle["metadata"]):
+        return False
+    if verification_summary and any(status not in {"passed", "passed_with_warnings"} for status in verification_summary.values()):
+        return False
+    return bool(bundle["metadata"])
 
 
 if __name__ == "__main__":

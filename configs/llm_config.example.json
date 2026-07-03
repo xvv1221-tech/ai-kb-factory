@@ -2,28 +2,51 @@
   "providers": {
     "fake": {
       "type": "fake",
-      "model": "fake-kb-governor"
+      "model": "fake-kb-governor",
+      "default_model": "fake-kb-governor",
+      "json_mode": true
     },
     "openai_compatible": {
       "type": "openai_compatible",
       "base_url": "https://api.openai.com/v1",
       "api_key_env": "OPENAI_API_KEY",
-      "model": "gpt-4o-mini"
+      "model": "gpt-4o-mini",
+      "default_model": "gpt-4o-mini",
+      "reasoning_model": "gpt-4o-mini",
+      "json_mode": true
+    },
+    "deepseek": {
+      "type": "openai_compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "model": "deepseek-v4-flash",
+      "default_model": "deepseek-v4-flash",
+      "reasoning_model": "deepseek-v4-pro",
+      "json_mode": true
     }
   },
   "defaults": {
     "provider": "fake",
     "model": "fake-kb-governor",
+    "default_model": "fake-kb-governor",
+    "reasoning_model": "fake-kb-governor",
+    "json_mode": true,
     "temperature": 0,
     "timeout_seconds": 60,
     "max_retries": 2,
     "max_calls_per_run": 200,
     "max_tokens_per_run": 1000000,
+    "max_estimated_tokens_per_run": 1000000,
+    "budget_usd_limit": 5.0,
     "prompt_version": "v0.5a-governance",
-    "cache_enabled": true
+    "cache_enabled": true,
+    "vision_enabled": false,
+    "vision_provider": null,
+    "vision_model": null
   },
   "safety": {
     "require_sensitive_scan": true,
-    "allow_direct_llm_calls": false
+    "allow_direct_llm_calls": false,
+    "allow_vision_api_calls": false
   }
 }

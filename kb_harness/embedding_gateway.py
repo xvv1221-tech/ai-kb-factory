@@ -30,10 +30,10 @@ class EmbeddingGateway:
     ) -> None:
         self.workspace = resolve_workspace(workspace)
         ensure_workspace_logs(self.workspace)
-        config = load_embedding_config(self.workspace)
+        config = load_embedding_config(self.workspace, provider_override=provider)
         self.requested_mode = mode
         self.mode = mode
-        self.provider = provider or config.get("provider", "fake")
+        self.provider = config.get("provider", "fake")
         self.model = model or config.get("model", "fake-embedding")
         self.base_url = config.get("base_url")
         self.api_key = config.get("api_key")
@@ -118,7 +118,7 @@ class EmbeddingGateway:
         )
 
 
-def load_embedding_config(workspace: Path) -> dict[str, Any]:
+def load_embedding_config(workspace: Path, provider_override: str | None = None) -> dict[str, Any]:
     env = load_env_files([Path.cwd() / ".env", workspace / ".env"])
     config = read_json(workspace_join(workspace, "configs/embedding_config.json"), default=None)
     if config is None:
@@ -130,12 +130,23 @@ def load_embedding_config(workspace: Path) -> dict[str, Any]:
     providers = config.get("providers", {}) if isinstance(config.get("providers"), dict) else {}
     defaults = config.get("defaults", {}) if isinstance(config.get("defaults"), dict) else {}
     gateway = config.get("gateway", {}) if isinstance(config.get("gateway"), dict) else {}
-    provider = str(defaults.get("provider") or gateway.get("provider") or "fake")
+    provider = str(provider_override or defaults.get("provider") or gateway.get("provider") or "fake")
     provider_config = providers.get(provider, {}) if isinstance(providers.get(provider), dict) else {}
-    api_key_env = str(provider_config.get("api_key_env") or gateway.get("api_key_env") or "OPENAI_API_KEY")
+    api_key_env = str(provider_config.get("api_key_env") or gateway.get("api_key_env") or "EMBEDDING_API_KEY")
+    model_value = (
+        provider_config.get("model")
+        or provider_config.get("default_model")
+        or defaults.get("model")
+        or defaults.get("default_model")
+        if provider_override
+        else defaults.get("model")
+        or defaults.get("default_model")
+        or provider_config.get("model")
+        or provider_config.get("default_model")
+    )
     return {
         "provider": provider,
-        "model": defaults.get("model") or provider_config.get("model") or "fake-embedding",
+        "model": model_value or "fake-embedding",
         "base_url": provider_config.get("base_url") or gateway.get("base_url"),
         "api_key": env.get(api_key_env) or os.environ.get(api_key_env),
     }

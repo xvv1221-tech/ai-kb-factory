@@ -41,7 +41,7 @@ def load_config(path: str | Path, *, required_keys: list[str] | None = None) -> 
 
 def load_llm_gateway_config(config_dir: str | Path) -> dict[str, Any]:
     config_path = Path(config_dir) / "llm_config.example.json"
-    return load_json_config(config_path, required_keys=["gateway", "defaults"])
+    return load_json_config(config_path, required_keys=["providers", "defaults"])
 
 
 def _load_simple_yaml(path: Path, *, required_keys: list[str] | None = None) -> dict[str, Any]:

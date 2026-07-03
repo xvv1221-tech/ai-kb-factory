@@ -124,6 +124,7 @@
       ],
       "produces": [
         { "path": "review/review_items.jsonl", "type": "file", "format": "jsonl", "required_fields": ["status"] },
+        { "path": "review/vision_review_items.jsonl", "type": "file", "format": "jsonl", "required_fields": ["status"], "optional": true },
         { "path": "review/correction_rules.jsonl", "type": "file", "format": "jsonl" }
       ],
       "verification_tool": "verify_stage_outputs.py",
@@ -188,6 +189,7 @@
         { "path": "reports/build_report.md", "type": "file", "format": "markdown" },
         { "path": "reports/quality_report.md", "type": "file", "format": "markdown" },
         { "path": "reports/cost_report.md", "type": "file", "format": "markdown" },
+        { "path": "reports/real_api_validation_report.md", "type": "file", "format": "markdown" },
         { "path": "review/taxonomy_accuracy.json", "type": "file", "format": "json" },
         { "path": "evals/golden_questions.jsonl", "type": "file", "format": "jsonl" },
         { "path": "metadata/industry_glossary.jsonl", "type": "file", "format": "jsonl" }

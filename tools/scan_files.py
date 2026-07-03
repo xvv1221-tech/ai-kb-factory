@@ -36,6 +36,7 @@ def main() -> int:
     parser.add_argument("--source-path", required=True)
     parser.add_argument("--include-ext", action="append", help="Comma-separated extension allowlist, e.g. md,txt,pdf.")
     parser.add_argument("--exclude-pattern", action="append", default=[], help="Glob pattern applied to relative paths.")
+    parser.add_argument("--max-files", type=int, default=None, help="Limit the number of files scanned for small smoke runs.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -66,7 +67,7 @@ def main() -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 2
 
-        files, errors = scan_source(source_path, include_ext=include_ext, exclude_patterns=args.exclude_pattern)
+        files, errors = scan_source(source_path, include_ext=include_ext, exclude_patterns=args.exclude_pattern, max_files=args.max_files)
         warnings = [f"{len(errors)} files could not be hashed or stat'ed"] if errors else []
         unsupported_count = sum(1 for item in files if item["status"] == "unsupported")
         if unsupported_count:
@@ -130,6 +131,7 @@ def main() -> int:
                 "files_total": len(files),
                 "files_supported": inventory["files_supported"],
                 "files_unsupported": unsupported_count,
+                "max_files": args.max_files,
                 "scan_errors": len(errors),
             },
             warnings=warnings,
@@ -159,6 +161,7 @@ def scan_source(
     *,
     include_ext: set[str] | None,
     exclude_patterns: list[str],
+    max_files: int | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     files: list[dict[str, object]] = []
     errors: list[dict[str, object]] = []
@@ -171,6 +174,8 @@ def scan_source(
         extension = normalize_extension(path.suffix)
         if include_ext is not None and extension not in include_ext:
             continue
+        if max_files is not None and len(files) >= max_files:
+            break
         warnings: list[str] = []
         status = "supported" if extension in SUPPORTED_EXTENSIONS else "unsupported"
         if status == "unsupported":

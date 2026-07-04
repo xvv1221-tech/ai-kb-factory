@@ -7,6 +7,7 @@ configs/embedding_config.json
 
 __pycache__/
 *.pyc
+.DS_Store
 .pytest_cache/
 .mypy_cache/
 
@@ -15,6 +16,7 @@ runs/
 outputs/
 logs/
 *.log
+demo_packages/
 
 kb_workspace/
 *_workspace/

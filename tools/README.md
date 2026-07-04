@@ -22,3 +22,4 @@ All tools in this directory are Runtime neutral. Hermes or any other Agent Runti
 - `eval_retrieval.py`: retrieval-only evaluation for vector, FTS5, or hybrid retrievers with Recall@5, MRR, Hit@K, source hit, term hit, rejection metrics, and hybrid comparison report.
 - `generate_wiki_seed.py`: navigation-only wiki seed.
 - `generate_build_report.py`: build, cost, and quality reports.
+- `package_demo_workspace.py`: packages a redacted internal demo bundle from a demo-safe workspace without raw chunks, logs, caches, indexes, or provider configs.

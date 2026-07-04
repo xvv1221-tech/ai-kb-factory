@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from kb_harness.io_utils import read_json, read_jsonl, write_json, write_jsonl
 from kb_harness.log_utils import safe_log_tool_result
 from kb_harness.path_utils import resolve_path, resolve_workspace, workspace_join
+from kb_harness.query_type_router import QueryRoute, classify_query_type
 from kb_harness.retrieval_utils import (
     build_query_vectors,
     chunk_text,
@@ -29,7 +30,8 @@ from kb_harness.tool_result import build_tool_result, utc_now
 
 TOOL_NAME = "eval_retrieval.py"
 STAGE_ID = "stage_8_retrieval_eval"
-RETRIEVERS = ("vector", "fts", "hybrid")
+BASELINE_RETRIEVERS = ("vector", "fts", "hybrid")
+RETRIEVERS = (*BASELINE_RETRIEVERS, "routed")
 
 
 def main() -> int:
@@ -50,6 +52,7 @@ def main() -> int:
     output_prefix = args.output_prefix or infer_output_prefix(questions_path, rejection_path)
     results_path, metrics_path, report_path = eval_output_paths(workspace, args.retriever, output_prefix)
     comparison_path = comparison_report_path(workspace, output_prefix)
+    routed_comparison_path = routed_comparison_report_path(workspace, output_prefix)
 
     try:
         bundle = run_eval(
@@ -94,6 +97,14 @@ def main() -> int:
         if comparison_report:
             comparison_path.write_text(comparison_report, encoding="utf-8")
             output_paths.append(str(comparison_path))
+        routed_comparison_report = render_routed_comparison_report(workspace, output_prefix=output_prefix)
+        if routed_comparison_report:
+            routed_comparison_path.write_text(routed_comparison_report, encoding="utf-8")
+            output_paths.append(str(routed_comparison_path))
+            if output_prefix:
+                legacy_routed_path = routed_comparison_report_path(workspace, None)
+                legacy_routed_path.write_text(routed_comparison_report, encoding="utf-8")
+                output_paths.append(str(legacy_routed_path))
         result = build_tool_result(
             tool_name=TOOL_NAME,
             stage_id=STAGE_ID,
@@ -147,12 +158,12 @@ def run_eval(
         raise ValueError(f"Unsupported retriever: {retriever}")
 
     embedding_by_chunk: dict[Any, Any] = {}
-    if retriever in {"vector", "hybrid"}:
+    if retriever in {"vector", "hybrid", "routed"}:
         embeddings = read_jsonl(workspace_join(workspace, "indexes/vector/embeddings.jsonl"))
         if not embeddings:
             raise FileNotFoundError("indexes/vector/embeddings.jsonl is empty or missing")
         embedding_by_chunk = {item.get("chunk_id"): item.get("vector") for item in embeddings}
-    if retriever in {"fts", "hybrid"} and not workspace_join(workspace, "indexes/fts/fts.sqlite").exists():
+    if retriever in {"fts", "hybrid", "routed"} and not workspace_join(workspace, "indexes/fts/fts.sqlite").exists():
         raise FileNotFoundError("indexes/fts/fts.sqlite is missing; run tools/build_fts_index.py first")
 
     query_texts = [str(item.get("question", "")) for item in questions + rejection_questions]
@@ -165,7 +176,7 @@ def run_eval(
         "query_embedding_cache_hits": 0,
         "query_embedding_cache_misses": 0,
     }
-    if retriever in {"vector", "hybrid"}:
+    if retriever in {"vector", "hybrid", "routed"}:
         query_vectors, query_embedding_info = build_query_vectors(
             workspace,
             manifest,
@@ -234,6 +245,7 @@ def evaluate_golden_question(
 ) -> dict[str, Any]:
     expected_sources = normalize_list(question.get("expected_source_files"))
     expected_terms = normalize_list(question.get("expected_terms"))
+    route = route_for_query(retriever, question.get("question", ""))
     retrieved = retrieve(
         question.get("question", ""),
         chunks,
@@ -241,7 +253,7 @@ def evaluate_golden_question(
         query_vector=query_vector,
         top_k=top_k,
         workspace=workspace,
-        retriever=retriever,
+        retriever=route.retriever if route else retriever,
     )
     first_rank = None
     source_hit = False
@@ -288,6 +300,7 @@ def evaluate_golden_question(
         "expected_terms_found": sorted(found_terms),
         "expected_term_hit_rate": term_hit_rate,
         "failure_reason": failure_reason,
+        **route_fields(route),
     }
 
 
@@ -302,6 +315,7 @@ def evaluate_rejection_question(
     retriever: str,
 ) -> dict[str, Any]:
     forbidden_terms = normalize_list(question.get("forbidden_overlap_terms"))
+    route = route_for_query(retriever, question.get("question", ""))
     retrieved = retrieve(
         question.get("question", ""),
         chunks,
@@ -309,7 +323,7 @@ def evaluate_rejection_question(
         query_vector=query_vector,
         top_k=top_k,
         workspace=workspace,
-        retriever=retriever,
+        retriever=route.retriever if route else retriever,
     )
     found_terms: set[str] = set()
     for item in retrieved:
@@ -329,6 +343,26 @@ def evaluate_rejection_question(
         "false_positive": false_positive,
         "no_answer_candidate": not false_positive,
         "max_score": retrieved[0]["score"] if retrieved else 0.0,
+        **route_fields(route),
+    }
+
+
+def route_for_query(retriever: str, query: Any) -> QueryRoute | None:
+    if retriever != "routed":
+        return None
+    return classify_query_type(str(query or ""))
+
+
+def route_fields(route: QueryRoute | None) -> dict[str, Any]:
+    if route is None:
+        return {}
+    return {
+        "routed_query_type": route.query_type,
+        "selected_retriever": route.retriever,
+        "routing_confidence": route.confidence,
+        "routing_reason": route.reason,
+        "matched_rules": route.matched_rules,
+        "requires_refusal_check": route.requires_refusal_check,
     }
 
 
@@ -390,6 +424,7 @@ def compute_metrics(
     question_types = Counter(str(item.get("question_type") or "unknown") for item in questions)
     difficulties = Counter(str(item.get("difficulty") or "unknown") for item in questions)
     failure_reasons = Counter(str(item.get("failure_reason") or "passed") for item in golden_results)
+    routing_metrics = compute_routing_metrics(golden_results, rejection_results)
     return {
         "schema_version": "0.1.0",
         "evaluated_at": utc_now(),
@@ -412,6 +447,7 @@ def compute_metrics(
         "metrics_by_question_type": grouped_retrieval_metrics(golden_results, group_field="question_type"),
         "metrics_by_difficulty": grouped_retrieval_metrics(golden_results, group_field="difficulty"),
         "failure_reason_distribution": dict(failure_reasons),
+        **routing_metrics,
         "embedding_mode": manifest.get("embedding_mode"),
         "embedding_provider": manifest.get("provider"),
         "embedding_model": manifest.get("model"),
@@ -426,6 +462,59 @@ def grouped_retrieval_metrics(golden_results: list[dict[str, Any]], *, group_fie
     for item in golden_results:
         grouped.setdefault(str(item.get(group_field) or "unknown"), []).append(item)
     return {group: summarize_golden_group(items) for group, items in sorted(grouped.items())}
+
+
+def compute_routing_metrics(
+    golden_results: list[dict[str, Any]],
+    rejection_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    routed_records = [item for item in [*golden_results, *rejection_results] if item.get("selected_retriever")]
+    if not routed_records:
+        return {
+            "routing_accuracy": None,
+            "routing_match_count": 0,
+            "routing_mismatch_count": 0,
+            "selected_retriever_distribution": {},
+            "requires_refusal_check_count": 0,
+            "average_routing_confidence": None,
+            "routing_mismatches": [],
+        }
+    matches = [item for item in routed_records if route_matches_label(item)]
+    confidences = [float(item.get("routing_confidence") or 0.0) for item in routed_records]
+    selected_distribution = Counter(str(item.get("selected_retriever") or "unknown") for item in routed_records)
+    mismatches = [
+        {
+            "question_id": item.get("question_id"),
+            "expected_question_type": expected_route_type(item),
+            "routed_query_type": item.get("routed_query_type"),
+            "selected_retriever": item.get("selected_retriever"),
+            "matched_rules": item.get("matched_rules") or [],
+        }
+        for item in routed_records
+        if not route_matches_label(item)
+    ][:20]
+    return {
+        "routing_accuracy": round(len(matches) / len(routed_records), 4),
+        "routing_match_count": len(matches),
+        "routing_mismatch_count": len(routed_records) - len(matches),
+        "selected_retriever_distribution": dict(selected_distribution),
+        "requires_refusal_check_count": sum(1 for item in routed_records if item.get("requires_refusal_check")),
+        "average_routing_confidence": round(sum(confidences) / len(confidences), 4),
+        "routing_mismatches": mismatches,
+    }
+
+
+def route_matches_label(item: dict[str, Any]) -> bool:
+    return str(item.get("routed_query_type") or "") == expected_route_type(item)
+
+
+def expected_route_type(item: dict[str, Any]) -> str:
+    if item.get("record_type") == "rejection":
+        return "rejection_candidate"
+    question_type = str(item.get("question_type") or "unknown")
+    if question_type == "rejection":
+        return "rejection_candidate"
+    return question_type
 
 
 def summarize_golden_group(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -499,6 +588,8 @@ def render_report(bundle: dict[str, Any]) -> str:
             f"- Rejection false positive rate: {metrics['rejection_false_positive_rate']}",
             f"- No-answer candidate rate: {metrics['no_answer_candidate_rate']}",
             "",
+            *format_routing_metrics_block(metrics),
+            "",
             "## 3.1 Metrics By Question Type",
             "",
             *format_group_metrics(metrics.get("metrics_by_question_type", {})),
@@ -570,10 +661,16 @@ def comparison_report_path(workspace: Path, output_prefix: str | None = None) ->
     return workspace_join(workspace, "evals/hybrid_comparison_report.md")
 
 
+def routed_comparison_report_path(workspace: Path, output_prefix: str | None = None) -> Path:
+    if output_prefix:
+        return workspace_join(workspace, f"evals/{output_prefix}_routed_comparison_report.md")
+    return workspace_join(workspace, "evals/routed_comparison_report.md")
+
+
 def retriever_index_path(workspace: Path, retriever: str) -> Path:
     if retriever == "fts":
         return workspace_join(workspace, "indexes/fts/fts.sqlite")
-    if retriever == "hybrid":
+    if retriever in {"hybrid", "routed"}:
         return workspace_join(workspace, "indexes")
     return workspace_join(workspace, "indexes/vector/embeddings.jsonl")
 
@@ -587,11 +684,11 @@ def write_legacy_vector_outputs(workspace: Path, bundle: dict[str, Any]) -> None
 def render_comparison_report(workspace: Path, *, output_prefix: str | None = None) -> str:
     metrics_by_retriever = {
         retriever: read_json(eval_output_paths(workspace, retriever, output_prefix)[1], default=None)
-        for retriever in RETRIEVERS
+        for retriever in BASELINE_RETRIEVERS
     }
     results_by_retriever = {
         retriever: read_jsonl(eval_output_paths(workspace, retriever, output_prefix)[0])
-        for retriever in RETRIEVERS
+        for retriever in BASELINE_RETRIEVERS
     }
     if not any(metrics_by_retriever.values()):
         return ""
@@ -664,6 +761,68 @@ def render_comparison_report(workspace: Path, *, output_prefix: str | None = Non
     return "\n".join(lines)
 
 
+def render_routed_comparison_report(workspace: Path, *, output_prefix: str | None = None) -> str:
+    metrics_by_retriever = {
+        retriever: read_json(eval_output_paths(workspace, retriever, output_prefix)[1], default=None)
+        for retriever in RETRIEVERS
+    }
+    results_by_retriever = {
+        retriever: read_jsonl(eval_output_paths(workspace, retriever, output_prefix)[0])
+        for retriever in RETRIEVERS
+    }
+    routed_metrics = metrics_by_retriever.get("routed")
+    if not routed_metrics:
+        return ""
+
+    reference = routed_metrics
+    lines = [
+        "# Routed Retrieval Comparison Report",
+        "",
+        "## 1. Eval Set Summary",
+        "",
+        f"- Golden questions: {reference.get('golden_question_count', 'not_run')}",
+        f"- Rejection questions: {reference.get('rejection_question_count', 'not_run')}",
+        f"- Top K: {reference.get('top_k', 'not_run')}",
+        "",
+        "## 2. Overall Metrics",
+        "",
+        *format_overall_metrics_table(metrics_by_retriever, RETRIEVERS),
+        "",
+        "## 3. Metrics By Question Type",
+        "",
+        *format_comparison_group_metrics(metrics_by_retriever, "metrics_by_question_type", RETRIEVERS),
+        "",
+        "## 4. Routing Accuracy",
+        "",
+        f"- Routing accuracy: {routed_metrics.get('routing_accuracy')}",
+        f"- Routing match count: {routed_metrics.get('routing_match_count')}",
+        f"- Routing mismatch count: {routed_metrics.get('routing_mismatch_count')}",
+        f"- Average routing confidence: {routed_metrics.get('average_routing_confidence')}",
+        f"- Requires refusal check count: {routed_metrics.get('requires_refusal_check_count')}",
+        "",
+        "## 5. Retriever Selected Distribution",
+        "",
+        *format_distribution(routed_metrics.get("selected_retriever_distribution") or {}),
+        "",
+        "## 6. Cases Where Routing Chose Wrong Retriever",
+        "",
+        *format_routed_case_block(cases_where_routing_chose_non_best(results_by_retriever)),
+        "",
+        "## 7. Cases Where Routing Type Mismatched Labels",
+        "",
+        *format_routing_mismatch_block(routed_metrics.get("routing_mismatches") or []),
+    ]
+    routed_vs_hybrid = compare_routed_vs_hybrid(results_by_retriever)
+    lines.extend(["", "## 8. Cases Where Routed Beats Default Hybrid", ""])
+    lines.extend(format_routed_case_block(routed_vs_hybrid["routed_beats_hybrid"]))
+    lines.extend(["", "## 9. Cases Where Routed Hurts", ""])
+    lines.extend(format_routed_case_block(routed_vs_hybrid["routed_hurts"]))
+    lines.extend(["", "## 10. Recommendation", ""])
+    lines.extend(format_routed_recommendation(metrics_by_retriever))
+    lines.append("")
+    return "\n".join(lines)
+
+
 def format_metrics_block(metrics: dict[str, Any] | None) -> list[str]:
     if not metrics:
         return ["- Not run yet."]
@@ -680,6 +839,27 @@ def format_metrics_block(metrics: dict[str, Any] | None) -> list[str]:
     return [f"- {key}: {metrics.get(key)}" for key in keys]
 
 
+def format_routing_metrics_block(metrics: dict[str, Any]) -> list[str]:
+    if metrics.get("retriever") != "routed":
+        return []
+    lines = [
+        "## 3.0 Routing Metrics",
+        "",
+        f"- Routing accuracy: {metrics.get('routing_accuracy')}",
+        f"- Routing match count: {metrics.get('routing_match_count')}",
+        f"- Routing mismatch count: {metrics.get('routing_mismatch_count')}",
+        f"- Average routing confidence: {metrics.get('average_routing_confidence')}",
+        f"- Requires refusal check count: {metrics.get('requires_refusal_check_count')}",
+        "- Selected retriever distribution:",
+    ]
+    distribution = metrics.get("selected_retriever_distribution") or {}
+    if not distribution:
+        lines.append("  - none: 0")
+    for retriever, count in sorted(distribution.items()):
+        lines.append(f"  - {retriever}: {count}")
+    return lines
+
+
 def format_group_metrics(grouped: dict[str, dict[str, Any]]) -> list[str]:
     if not grouped:
         return ["- Not available."]
@@ -692,9 +872,12 @@ def format_group_metrics(grouped: dict[str, dict[str, Any]]) -> list[str]:
     ]
 
 
-def format_overall_metrics_table(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
+def format_overall_metrics_table(
+    metrics_by_retriever: dict[str, dict[str, Any] | None],
+    retrievers: tuple[str, ...] = BASELINE_RETRIEVERS,
+) -> list[str]:
     lines = ["| Retriever | Recall@5 | MRR | Hit@1 | Hit@3 | Hit@5 | Source Hit | Term Hit | Rejection FP |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for retriever in RETRIEVERS:
+    for retriever in retrievers:
         metrics = metrics_by_retriever.get(retriever)
         if not metrics:
             lines.append(f"| {retriever} | not_run | not_run | not_run | not_run | not_run | not_run | not_run | not_run |")
@@ -705,7 +888,11 @@ def format_overall_metrics_table(metrics_by_retriever: dict[str, dict[str, Any] 
     return lines
 
 
-def format_comparison_group_metrics(metrics_by_retriever: dict[str, dict[str, Any] | None], group_key: str) -> list[str]:
+def format_comparison_group_metrics(
+    metrics_by_retriever: dict[str, dict[str, Any] | None],
+    group_key: str,
+    retrievers: tuple[str, ...] = BASELINE_RETRIEVERS,
+) -> list[str]:
     group_names = sorted(
         {
             group
@@ -716,13 +903,15 @@ def format_comparison_group_metrics(metrics_by_retriever: dict[str, dict[str, An
     )
     if not group_names:
         return ["- Not available."]
+    title_by_retriever = {"vector": "Vector MRR", "fts": "FTS MRR", "hybrid": "Hybrid MRR", "routed": "Routed MRR"}
+    header = ["Group", *[title_by_retriever.get(retriever, retriever) for retriever in retrievers], "Winner"]
     lines = [
-        "| Group | Vector MRR | FTS MRR | Hybrid MRR | Winner |",
-        "| --- | ---: | ---: | ---: | --- |",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---", *["---:" for _ in retrievers], "---"]) + " |",
     ]
     for group in group_names:
         values = {}
-        for retriever in RETRIEVERS:
+        for retriever in retrievers:
             metrics = metrics_by_retriever.get(retriever) or {}
             values[retriever] = ((metrics.get(group_key) or {}).get(group) or {}).get("mrr")
         numeric = {retriever: value for retriever, value in values.items() if isinstance(value, (int, float))}
@@ -731,7 +920,8 @@ def format_comparison_group_metrics(metrics_by_retriever: dict[str, dict[str, An
             winners = "/".join(sorted(retriever for retriever, value in numeric.items() if round(value, 8) == round(best, 8)))
         else:
             winners = "not_run"
-        lines.append(f"| {group} | {values.get('vector')} | {values.get('fts')} | {values.get('hybrid')} | {winners} |")
+        row_values = [str(values.get(retriever)) for retriever in retrievers]
+        lines.append("| " + " | ".join([group, *row_values, winners]) + " |")
     return lines
 
 
@@ -829,6 +1019,98 @@ def format_case_block(cases: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def format_routed_case_block(cases: list[dict[str, Any]]) -> list[str]:
+    if not cases:
+        return ["- None."]
+    lines = []
+    for case in cases[:10]:
+        lines.append(
+            "- {question_id} | type={question_type} | selected={selected_retriever} | vector={vector} | fts={fts} | hybrid={hybrid} | routed={routed}".format(
+                **case
+            )
+        )
+    return lines
+
+
+def format_routing_mismatch_block(cases: list[dict[str, Any]]) -> list[str]:
+    if not cases:
+        return ["- None."]
+    return [
+        "- {question_id} | expected={expected_question_type} | routed={routed_query_type} | selected={selected_retriever} | rules={rules}".format(
+            question_id=case.get("question_id"),
+            expected_question_type=case.get("expected_question_type"),
+            routed_query_type=case.get("routed_query_type"),
+            selected_retriever=case.get("selected_retriever"),
+            rules=",".join(str(rule) for rule in case.get("matched_rules", [])),
+        )
+        for case in cases[:10]
+    ]
+
+
+def format_distribution(distribution: dict[str, Any]) -> list[str]:
+    if not distribution:
+        return ["- None."]
+    return [f"- {key}: {value}" for key, value in sorted(distribution.items())]
+
+
+def cases_where_routing_chose_non_best(results_by_retriever: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    by_retriever = {
+        retriever: {item.get("question_id"): item for item in golden_only(results)}
+        for retriever, results in results_by_retriever.items()
+    }
+    output = []
+    for question_id, routed in sorted(by_retriever.get("routed", {}).items()):
+        selected = str(routed.get("selected_retriever") or "")
+        if selected not in BASELINE_RETRIEVERS:
+            continue
+        ranks = {
+            "vector": rank_value(by_retriever.get("vector", {}).get(question_id)),
+            "fts": rank_value(by_retriever.get("fts", {}).get(question_id)),
+            "hybrid": rank_value(by_retriever.get("hybrid", {}).get(question_id)),
+            "routed": rank_value(routed),
+        }
+        best_rank = min(ranks[retriever] for retriever in BASELINE_RETRIEVERS)
+        if ranks[selected] > best_rank:
+            output.append(
+                {
+                    "question_id": question_id,
+                    "question_type": routed.get("question_type"),
+                    "selected_retriever": selected,
+                    **ranks,
+                }
+            )
+    return output
+
+
+def compare_routed_vs_hybrid(results_by_retriever: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    routed_by_id = {item.get("question_id"): item for item in golden_only(results_by_retriever.get("routed", []))}
+    hybrid_by_id = {item.get("question_id"): item for item in golden_only(results_by_retriever.get("hybrid", []))}
+    vector_by_id = {item.get("question_id"): item for item in golden_only(results_by_retriever.get("vector", []))}
+    fts_by_id = {item.get("question_id"): item for item in golden_only(results_by_retriever.get("fts", []))}
+    output = {"routed_beats_hybrid": [], "routed_hurts": []}
+    for question_id, routed in sorted(routed_by_id.items()):
+        hybrid = hybrid_by_id.get(question_id)
+        if not hybrid:
+            continue
+        ranks = {
+            "vector": rank_value(vector_by_id.get(question_id)),
+            "fts": rank_value(fts_by_id.get(question_id)),
+            "hybrid": rank_value(hybrid),
+            "routed": rank_value(routed),
+        }
+        case = {
+            "question_id": question_id,
+            "question_type": routed.get("question_type"),
+            "selected_retriever": routed.get("selected_retriever"),
+            **ranks,
+        }
+        if ranks["routed"] < ranks["hybrid"]:
+            output["routed_beats_hybrid"].append(case)
+        if ranks["routed"] > ranks["hybrid"]:
+            output["routed_hurts"].append(case)
+    return output
+
+
 def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
     vector = metrics_by_retriever.get("vector") or {}
     fts = metrics_by_retriever.get("fts") or {}
@@ -859,6 +1141,34 @@ def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, An
         "- default policy candidate: semantic_lookup / broad concept -> Vector-first.",
         "- default policy candidate: cross_doc_summary / comparison / mixed query -> Hybrid RRF.",
         "- default policy candidate: no-answer / rejection -> refusal candidate check.",
+    ]
+
+
+def format_routed_recommendation(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
+    routed = metrics_by_retriever.get("routed") or {}
+    hybrid = metrics_by_retriever.get("hybrid") or {}
+    fts = metrics_by_retriever.get("fts") or {}
+    if not routed:
+        return ["- routed retrieval has not been evaluated yet."]
+    routed_fp = float(routed.get("rejection_false_positive_rate") or 0)
+    hybrid_fp = float(hybrid.get("rejection_false_positive_rate") or 0) if hybrid else routed_fp
+    routed_mrr = float(routed.get("mrr") or 0)
+    hybrid_mrr = float(hybrid.get("mrr") or 0) if hybrid else 0
+    fts_mrr = float(fts.get("mrr") or 0) if fts else 0
+    default_recommendation = (
+        "yes, as a deterministic policy layer"
+        if routed_mrr >= hybrid_mrr and routed_fp <= hybrid_fp
+        else "not yet; keep as an experimental policy until routing errors are reduced"
+    )
+    return [
+        f"- make routed default: {default_recommendation}.",
+        f"- routed vs hybrid MRR: {routed_mrr} vs {hybrid_mrr}.",
+        f"- routed vs FTS MRR: {routed_mrr} vs {fts_mrr}.",
+        f"- routing accuracy: {routed.get('routing_accuracy')}.",
+        "- keep FTS-first for exact_lookup, document_lookup, and setup_usage.",
+        "- keep vector-first for broad semantic_lookup, with FTS fallback during eval.",
+        "- keep hybrid for comparison, cross_doc_summary, risk_trace, and rejection_candidate.",
+        "- do not enter Agentic Retrieval until Answer + Citation Eval is added.",
     ]
 
 

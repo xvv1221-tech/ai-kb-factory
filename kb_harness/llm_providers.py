@@ -39,6 +39,10 @@ class FakeLLMProvider(BaseLLMProvider):
 
     def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
         prompt = "\n".join(message.get("content", "") for message in messages)
+        if "ANSWER_CONTEXT_JSON:" in prompt:
+            result = _fake_answer_generation(_extract_answer_context(prompt))
+            content = json.dumps(result, ensure_ascii=False)
+            return ProviderResponse(content=content, raw={"provider": self.name, "model": model, "content": content}, output_token_estimate=max(1, len(content) // 2))
         payload = _extract_file_context(prompt)
         text = str(payload.get("text", prompt))
         file_name = str(payload.get("file_name", ""))
@@ -121,6 +125,67 @@ def _extract_file_context(prompt: str) -> dict[str, Any]:
         return json.loads(raw)
     except json.JSONDecodeError:
         return {"text": prompt}
+
+
+def _extract_answer_context(prompt: str) -> dict[str, Any]:
+    start_marker = "ANSWER_CONTEXT_JSON:"
+    end_marker = "END_ANSWER_CONTEXT_JSON"
+    if start_marker not in prompt or end_marker not in prompt:
+        return {"question": prompt, "retrieved_chunks": []}
+    raw = prompt.split(start_marker, 1)[1].split(end_marker, 1)[0].strip()
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {"question": prompt, "retrieved_chunks": []}
+    except json.JSONDecodeError:
+        return {"question": prompt, "retrieved_chunks": []}
+
+
+def _fake_answer_generation(payload: dict[str, Any]) -> dict[str, Any]:
+    chunks = payload.get("retrieved_chunks") if isinstance(payload.get("retrieved_chunks"), list) else []
+    evidence_sufficient = bool(payload.get("evidence_sufficient")) and bool(chunks)
+    if not evidence_sufficient:
+        return {
+            "answer": "当前知识库没有找到充分依据。",
+            "citations": [],
+            "refused": True,
+            "refusal_reason": "insufficient_retrieved_evidence",
+            "warnings": [],
+        }
+
+    citations = []
+    answer_parts = []
+    for chunk in chunks[:2]:
+        if not isinstance(chunk, dict):
+            continue
+        chunk_id = str(chunk.get("chunk_id") or "")
+        snippet = simple_summary(str(chunk.get("content") or chunk.get("content_snippet") or ""), max_chars=90)
+        if not chunk_id or not snippet:
+            continue
+        answer_parts.append(f"{snippet} [{chunk_id}]")
+        citations.append(
+            {
+                "source_file": str(chunk.get("source_file") or ""),
+                "chunk_id": chunk_id,
+                "page_no": chunk.get("page_no"),
+                "quoted_snippet": snippet,
+                "claim_supported": True,
+            }
+        )
+    if not citations:
+        return {
+            "answer": "当前知识库没有找到充分依据。",
+            "citations": [],
+            "refused": True,
+            "refusal_reason": "missing_citable_evidence",
+            "warnings": [],
+        }
+    return {
+        "answer": "根据已检索证据：" + "；".join(answer_parts),
+        "citations": citations,
+        "refused": False,
+        "refusal_reason": "",
+        "warnings": [],
+    }
 
 
 def _guess_category(file_name: str, text: str) -> tuple[str, str]:

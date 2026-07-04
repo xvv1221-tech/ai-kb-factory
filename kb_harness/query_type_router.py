@@ -11,6 +11,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs/query_type_router.json"
+DEFAULT_THRESHOLDS_PATH = REPO_ROOT / "configs/thresholds.json"
 
 SUPPORTED_QUERY_TYPES = {
     "exact_lookup",
@@ -36,6 +37,9 @@ class QueryRoute:
     reason: str
     matched_rules: list[str]
     requires_refusal_check: bool = False
+    original_retriever: str | None = None
+    routing_fallback_applied: bool = False
+    fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -167,9 +171,22 @@ DEFAULT_RULES: list[dict[str, Any]] = [
 ]
 
 
-def classify_query_type(question: str, rules: list[dict[str, Any]] | None = None) -> QueryRoute:
+DEFAULT_ROUTING_CONFIG: dict[str, Any] = {
+    "semantic_lookup_default": "hybrid",
+    "semantic_vector_fallback_enabled": True,
+    "semantic_vector_min_score": 0.0,
+    "semantic_keyword_hybrid_terms": ["工具", "平台", "标准", "配置", "方案", "风险", "能力"],
+}
+
+
+def classify_query_type(
+    question: str,
+    rules: list[dict[str, Any]] | None = None,
+    routing_config: dict[str, Any] | None = None,
+) -> QueryRoute:
     query = normalize_question(question)
     routing_rules = rules if rules is not None else load_query_type_rules()
+    semantic_config = normalize_routing_config(routing_config or load_routing_config())
     matches = [rule for rule in routing_rules if rule_matches(rule, query)]
     if not matches:
         return QueryRoute(
@@ -183,6 +200,15 @@ def classify_query_type(question: str, rules: list[dict[str, Any]] | None = None
     selected = matches[0]
     query_type = validate_query_type(str(selected.get("query_type") or "unknown"))
     retriever = validate_retriever(str(selected.get("retriever") or "hybrid"))
+    original_retriever = retriever
+    fallback_applied = False
+    fallback_reason = None
+    if query_type == "semantic_lookup":
+        retriever, fallback_applied, fallback_reason = apply_semantic_fallback(
+            query=query,
+            retriever=retriever,
+            config=semantic_config,
+        )
     return QueryRoute(
         query_type=query_type,
         retriever=retriever,
@@ -190,6 +216,9 @@ def classify_query_type(question: str, rules: list[dict[str, Any]] | None = None
         reason=str(selected.get("reason") or f"Matched rule {selected.get('rule_id')}."),
         matched_rules=[str(rule.get("rule_id") or "unnamed_rule") for rule in matches],
         requires_refusal_check=bool(selected.get("requires_refusal_check") or query_type == "rejection_candidate"),
+        original_retriever=original_retriever,
+        routing_fallback_applied=fallback_applied,
+        fallback_reason=fallback_reason,
     )
 
 
@@ -197,11 +226,45 @@ def load_query_type_rules(config_path: str | Path | None = None) -> list[dict[st
     path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
     if path.exists():
         payload = json.loads(path.read_text(encoding="utf-8"))
-        rules = payload.get("rules") if isinstance(payload, dict) else payload
+        rules = payload.get("rules", DEFAULT_RULES) if isinstance(payload, dict) else payload
         if not isinstance(rules, list):
             raise ValueError(f"query router config must contain a rules list: {path}")
         return [normalize_rule(rule) for rule in rules]
     return [normalize_rule(rule) for rule in DEFAULT_RULES]
+
+
+def load_routing_config(thresholds_path: str | Path | None = None) -> dict[str, Any]:
+    path = Path(thresholds_path) if thresholds_path else DEFAULT_THRESHOLDS_PATH
+    if not path.exists():
+        return dict(DEFAULT_ROUTING_CONFIG)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    routing = payload.get("routing", {}) if isinstance(payload, dict) else {}
+    if not isinstance(routing, dict):
+        raise ValueError(f"routing threshold config must be an object: {path}")
+    return normalize_routing_config(routing)
+
+
+def normalize_routing_config(config: dict[str, Any]) -> dict[str, Any]:
+    normalized = {**DEFAULT_ROUTING_CONFIG, **(config or {})}
+    normalized["semantic_lookup_default"] = validate_retriever(str(normalized.get("semantic_lookup_default") or "hybrid"))
+    normalized["semantic_vector_fallback_enabled"] = bool(normalized.get("semantic_vector_fallback_enabled"))
+    normalized["semantic_vector_min_score"] = clamp_confidence(normalized.get("semantic_vector_min_score"))
+    terms = normalized.get("semantic_keyword_hybrid_terms") or []
+    if isinstance(terms, str):
+        terms = [terms]
+    normalized["semantic_keyword_hybrid_terms"] = [str(term) for term in terms if str(term)]
+    return normalized
+
+
+def apply_semantic_fallback(query: str, retriever: str, config: dict[str, Any]) -> tuple[str, bool, str | None]:
+    if retriever != "vector":
+        return retriever, False, None
+    if config.get("semantic_lookup_default") == "hybrid":
+        return "hybrid", True, "semantic_lookup_default=hybrid"
+    keyword_terms = config.get("semantic_keyword_hybrid_terms") or []
+    if config.get("semantic_vector_fallback_enabled") and any(term in query for term in keyword_terms):
+        return "hybrid", True, "semantic_keyword_hybrid_terms matched"
+    return retriever, False, None
 
 
 def normalize_rule(rule: dict[str, Any]) -> dict[str, Any]:

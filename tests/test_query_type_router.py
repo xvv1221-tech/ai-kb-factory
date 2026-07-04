@@ -18,10 +18,13 @@ class QueryTypeRouterTest(unittest.TestCase):
         self.assertEqual(route.query_type, "cross_doc_summary")
         self.assertEqual(route.retriever, "hybrid")
 
-    def test_semantic_lookup_routes_to_vector(self) -> None:
+    def test_semantic_lookup_falls_back_to_hybrid(self) -> None:
         route = classify_query_type("外贸销售流程中，哪类 AI 工具能帮助 B2B 场景做智能化工作？")
         self.assertEqual(route.query_type, "semantic_lookup")
-        self.assertEqual(route.retriever, "vector")
+        self.assertEqual(route.original_retriever, "vector")
+        self.assertEqual(route.retriever, "hybrid")
+        self.assertTrue(route.routing_fallback_applied)
+        self.assertEqual(route.fallback_reason, "semantic_lookup_default=hybrid")
 
     def test_risk_trace_routes_to_hybrid(self) -> None:
         route = classify_query_type("哪些资料提示申报过程中存在待补、复核或需要确认的事项？")

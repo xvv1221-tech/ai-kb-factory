@@ -67,6 +67,34 @@ class SearchRoutedTest(unittest.TestCase):
             self.assertEqual(tool_result["metrics"]["query_type"], "rejection_candidate")
             self.assertTrue(tool_result["metrics"]["requires_refusal_check"])
 
+    def test_search_routed_records_semantic_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            make_eval_workspace(workspace)
+            run_tool("build_fts_index.py", "--workspace", str(workspace))
+
+            completed = run_tool(
+                "search_routed.py",
+                "--workspace",
+                str(workspace),
+                "--query",
+                "哪类工具适合帮助平台做智能化工作？",
+                "--top-k",
+                "3",
+                "--explain",
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            tool_result = json.loads(completed.stdout)
+            self.assertEqual(tool_result["metrics"]["query_type"], "semantic_lookup")
+            self.assertEqual(tool_result["metrics"]["original_retriever"], "vector")
+            self.assertEqual(tool_result["metrics"]["selected_retriever"], "hybrid")
+            self.assertTrue(tool_result["metrics"]["routing_fallback_applied"])
+            self.assertEqual(tool_result["metrics"]["fallback_reason"], "semantic_lookup_default=hybrid")
+            rows = read_jsonl(workspace / "retrieval/routed_results.jsonl")
+            self.assertEqual(rows[0]["selected_retriever"], "hybrid")
+            self.assertTrue(rows[0]["routing_fallback_applied"])
+
 
 def run_tool(tool_name: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(

@@ -20,6 +20,19 @@ class EvalRoutedRetrievalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir) / "workspace"
             make_eval_workspace(workspace)
+            append_jsonl(
+                workspace / "evals/golden_questions.jsonl",
+                {
+                    "question_id": "gq_004",
+                    "question": "哪类工具适合帮助机器人平台做智能化安装工作？",
+                    "question_type": "semantic_lookup",
+                    "expected_source_files": ["file_alpha"],
+                    "expected_terms": ["alpha", "platform"],
+                    "expected_answer_hint": "robot platform installation",
+                    "difficulty": "medium",
+                    "must_retrieve": True,
+                },
+            )
             run_tool("build_fts_index.py", "--workspace", str(workspace))
 
             for retriever in ("vector", "fts", "hybrid", "routed"):
@@ -42,14 +55,19 @@ class EvalRoutedRetrievalTest(unittest.TestCase):
             self.assertEqual(metrics["retriever"], "routed")
             self.assertIn("routing_accuracy", metrics)
             self.assertIn("selected_retriever_distribution", metrics)
+            self.assertIn("routing_fallback_count", metrics)
+            self.assertGreater(metrics["routing_fallback_count"], 0)
             self.assertGreater(metrics["golden_question_count"], 0)
 
             results = read_jsonl(workspace / "evals/routed_eval_results.jsonl")
             self.assertTrue(any(item.get("selected_retriever") for item in results))
+            self.assertTrue(any(item.get("routing_fallback_applied") for item in results))
 
             report = (workspace / "evals/routed_comparison_report.md").read_text(encoding="utf-8")
             self.assertIn("Routed Retrieval Comparison Report", report)
             self.assertIn("Routing Accuracy", report)
+            self.assertIn("Semantic Lookup Before/After", report)
+            self.assertIn("Cases Improved By Fallback", report)
             self.assertIn("Cases Where Routed Beats Default Hybrid", report)
 
 
@@ -69,6 +87,11 @@ def read_json(path: Path) -> dict:
 
 def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":

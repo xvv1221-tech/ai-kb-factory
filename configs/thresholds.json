@@ -5,5 +5,11 @@
   "max_file_size_mb_without_review": 50,
   "max_estimated_tokens_without_review": 1000000,
   "real_api_smoke_cost_usd_threshold": 5.0,
-  "parse_quality_vision_threshold": 0.2
+  "parse_quality_vision_threshold": 0.2,
+  "routing": {
+    "semantic_lookup_default": "hybrid",
+    "semantic_vector_fallback_enabled": true,
+    "semantic_vector_min_score": 0.0,
+    "semantic_keyword_hybrid_terms": ["工具", "平台", "标准", "配置", "方案", "风险", "能力"]
+  }
 }

@@ -74,11 +74,14 @@ def main() -> int:
         record = {
             "question": args.query,
             "query_type": route.query_type,
+            "original_retriever": route.original_retriever,
             "selected_retriever": route.retriever,
             "routing_confidence": route.confidence,
             "routing_reason": route.reason,
             "matched_rules": route.matched_rules,
             "requires_refusal_check": route.requires_refusal_check,
+            "routing_fallback_applied": route.routing_fallback_applied,
+            "fallback_reason": route.fallback_reason,
             "retrieval_results": strip_internal_fields(retrieval_results),
         }
         warnings = []
@@ -105,9 +108,12 @@ def main() -> int:
                 "query_count": 1,
                 "result_count": len(retrieval_results),
                 "query_type": route.query_type,
+                "original_retriever": route.original_retriever,
                 "selected_retriever": route.retriever,
                 "routing_confidence": route.confidence,
                 "requires_refusal_check": route.requires_refusal_check,
+                "routing_fallback_applied": route.routing_fallback_applied,
+                "fallback_reason": route.fallback_reason,
                 "dry_run": bool(args.dry_run),
                 **query_embedding_info,
             },

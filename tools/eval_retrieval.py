@@ -358,11 +358,14 @@ def route_fields(route: QueryRoute | None) -> dict[str, Any]:
         return {}
     return {
         "routed_query_type": route.query_type,
+        "original_retriever": route.original_retriever,
         "selected_retriever": route.retriever,
         "routing_confidence": route.confidence,
         "routing_reason": route.reason,
         "matched_rules": route.matched_rules,
         "requires_refusal_check": route.requires_refusal_check,
+        "routing_fallback_applied": route.routing_fallback_applied,
+        "fallback_reason": route.fallback_reason,
     }
 
 
@@ -476,12 +479,27 @@ def compute_routing_metrics(
             "routing_mismatch_count": 0,
             "selected_retriever_distribution": {},
             "requires_refusal_check_count": 0,
+            "routing_fallback_count": 0,
+            "fallback_reason_distribution": {},
+            "changed_route_questions": [],
             "average_routing_confidence": None,
             "routing_mismatches": [],
         }
     matches = [item for item in routed_records if route_matches_label(item)]
     confidences = [float(item.get("routing_confidence") or 0.0) for item in routed_records]
     selected_distribution = Counter(str(item.get("selected_retriever") or "unknown") for item in routed_records)
+    fallback_records = [item for item in routed_records if item.get("routing_fallback_applied")]
+    fallback_reasons = Counter(str(item.get("fallback_reason") or "unspecified") for item in fallback_records)
+    changed_route_questions = [
+        {
+            "question_id": item.get("question_id"),
+            "question_type": item.get("question_type") or expected_route_type(item),
+            "original_retriever": item.get("original_retriever"),
+            "selected_retriever": item.get("selected_retriever"),
+            "fallback_reason": item.get("fallback_reason"),
+        }
+        for item in fallback_records
+    ][:20]
     mismatches = [
         {
             "question_id": item.get("question_id"),
@@ -499,6 +517,9 @@ def compute_routing_metrics(
         "routing_mismatch_count": len(routed_records) - len(matches),
         "selected_retriever_distribution": dict(selected_distribution),
         "requires_refusal_check_count": sum(1 for item in routed_records if item.get("requires_refusal_check")),
+        "routing_fallback_count": len(fallback_records),
+        "fallback_reason_distribution": dict(fallback_reasons),
+        "changed_route_questions": changed_route_questions,
         "average_routing_confidence": round(sum(confidences) / len(confidences), 4),
         "routing_mismatches": mismatches,
     }
@@ -799,25 +820,39 @@ def render_routed_comparison_report(workspace: Path, *, output_prefix: str | Non
         f"- Routing mismatch count: {routed_metrics.get('routing_mismatch_count')}",
         f"- Average routing confidence: {routed_metrics.get('average_routing_confidence')}",
         f"- Requires refusal check count: {routed_metrics.get('requires_refusal_check_count')}",
+        f"- Routing fallback count: {routed_metrics.get('routing_fallback_count')}",
         "",
         "## 5. Retriever Selected Distribution",
         "",
         *format_distribution(routed_metrics.get("selected_retriever_distribution") or {}),
         "",
-        "## 6. Cases Where Routing Chose Wrong Retriever",
+        "## 6. Semantic Lookup Before/After",
+        "",
+        *format_semantic_before_after(metrics_by_retriever),
+        "",
+        "## 7. Changed Route Questions",
+        "",
+        *format_changed_route_questions(routed_metrics.get("changed_route_questions") or []),
+        "",
+        "## 8. Cases Where Routing Chose Wrong Retriever",
         "",
         *format_routed_case_block(cases_where_routing_chose_non_best(results_by_retriever)),
         "",
-        "## 7. Cases Where Routing Type Mismatched Labels",
+        "## 9. Cases Where Routing Type Mismatched Labels",
         "",
         *format_routing_mismatch_block(routed_metrics.get("routing_mismatches") or []),
     ]
     routed_vs_hybrid = compare_routed_vs_hybrid(results_by_retriever)
-    lines.extend(["", "## 8. Cases Where Routed Beats Default Hybrid", ""])
+    routed_vs_original = compare_routed_vs_original(results_by_retriever)
+    lines.extend(["", "## 10. Cases Improved By Fallback", ""])
+    lines.extend(format_routed_case_block(routed_vs_original["improved"]))
+    lines.extend(["", "## 11. Cases Worsened By Fallback", ""])
+    lines.extend(format_routed_case_block(routed_vs_original["worsened"]))
+    lines.extend(["", "## 12. Cases Where Routed Beats Default Hybrid", ""])
     lines.extend(format_routed_case_block(routed_vs_hybrid["routed_beats_hybrid"]))
-    lines.extend(["", "## 9. Cases Where Routed Hurts", ""])
+    lines.extend(["", "## 13. Cases Where Routed Hurts", ""])
     lines.extend(format_routed_case_block(routed_vs_hybrid["routed_hurts"]))
-    lines.extend(["", "## 10. Recommendation", ""])
+    lines.extend(["", "## 14. Recommendation", ""])
     lines.extend(format_routed_recommendation(metrics_by_retriever))
     lines.append("")
     return "\n".join(lines)
@@ -850,6 +885,7 @@ def format_routing_metrics_block(metrics: dict[str, Any]) -> list[str]:
         f"- Routing mismatch count: {metrics.get('routing_mismatch_count')}",
         f"- Average routing confidence: {metrics.get('average_routing_confidence')}",
         f"- Requires refusal check count: {metrics.get('requires_refusal_check_count')}",
+        f"- Routing fallback count: {metrics.get('routing_fallback_count')}",
         "- Selected retriever distribution:",
     ]
     distribution = metrics.get("selected_retriever_distribution") or {}
@@ -857,6 +893,12 @@ def format_routing_metrics_block(metrics: dict[str, Any]) -> list[str]:
         lines.append("  - none: 0")
     for retriever, count in sorted(distribution.items()):
         lines.append(f"  - {retriever}: {count}")
+    fallback_reasons = metrics.get("fallback_reason_distribution") or {}
+    lines.append("- Fallback reason distribution:")
+    if not fallback_reasons:
+        lines.append("  - none: 0")
+    for reason, count in sorted(fallback_reasons.items()):
+        lines.append(f"  - {reason}: {count}")
     return lines
 
 
@@ -1111,6 +1153,81 @@ def compare_routed_vs_hybrid(results_by_retriever: dict[str, list[dict[str, Any]
     return output
 
 
+def compare_routed_vs_original(results_by_retriever: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    routed_by_id = {item.get("question_id"): item for item in golden_only(results_by_retriever.get("routed", []))}
+    baseline_by_retriever = {
+        retriever: {item.get("question_id"): item for item in golden_only(results_by_retriever.get(retriever, []))}
+        for retriever in BASELINE_RETRIEVERS
+    }
+    output = {"improved": [], "worsened": []}
+    for question_id, routed in sorted(routed_by_id.items()):
+        original = str(routed.get("original_retriever") or routed.get("selected_retriever") or "")
+        selected = str(routed.get("selected_retriever") or "")
+        if original == selected or original not in BASELINE_RETRIEVERS:
+            continue
+        original_item = baseline_by_retriever.get(original, {}).get(question_id)
+        if not original_item:
+            continue
+        ranks = {
+            "vector": rank_value(baseline_by_retriever.get("vector", {}).get(question_id)),
+            "fts": rank_value(baseline_by_retriever.get("fts", {}).get(question_id)),
+            "hybrid": rank_value(baseline_by_retriever.get("hybrid", {}).get(question_id)),
+            "routed": rank_value(routed),
+        }
+        case = {
+            "question_id": question_id,
+            "question_type": routed.get("question_type"),
+            "selected_retriever": f"{original}->{selected}",
+            **ranks,
+        }
+        if ranks["routed"] < rank_value(original_item):
+            output["improved"].append(case)
+        elif ranks["routed"] > rank_value(original_item):
+            output["worsened"].append(case)
+    return output
+
+
+def format_semantic_before_after(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
+    rows = []
+    labels = {
+        "vector": "Before: vector",
+        "hybrid": "Hybrid reference",
+        "routed": "After: routed",
+    }
+    for retriever in ("vector", "hybrid", "routed"):
+        metrics = metrics_by_retriever.get(retriever) or {}
+        semantic = (metrics.get("metrics_by_question_type") or {}).get("semantic_lookup")
+        if not semantic:
+            continue
+        rows.append((labels[retriever], semantic))
+    if not rows:
+        return ["- semantic_lookup metrics are not available."]
+    lines = [
+        "| Run | Count | Recall@5 | MRR | Hit@1 | Hit@3 | Hit@5 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for label, semantic in rows:
+        lines.append(
+            f"| {label} | {semantic.get('question_count')} | {semantic.get('recall_at_5')} | {semantic.get('mrr')} | {semantic.get('hit_at_1')} | {semantic.get('hit_at_3')} | {semantic.get('hit_at_5')} |"
+        )
+    return lines
+
+
+def format_changed_route_questions(cases: list[dict[str, Any]]) -> list[str]:
+    if not cases:
+        return ["- None."]
+    return [
+        "- {question_id} | type={question_type} | route={original_retriever}->{selected_retriever} | reason={fallback_reason}".format(
+            question_id=case.get("question_id"),
+            question_type=case.get("question_type"),
+            original_retriever=case.get("original_retriever"),
+            selected_retriever=case.get("selected_retriever"),
+            fallback_reason=case.get("fallback_reason"),
+        )
+        for case in cases[:20]
+    ]
+
+
 def format_retriever_recommendation(metrics_by_retriever: dict[str, dict[str, Any] | None]) -> list[str]:
     vector = metrics_by_retriever.get("vector") or {}
     fts = metrics_by_retriever.get("fts") or {}
@@ -1155,6 +1272,7 @@ def format_routed_recommendation(metrics_by_retriever: dict[str, dict[str, Any] 
     routed_mrr = float(routed.get("mrr") or 0)
     hybrid_mrr = float(hybrid.get("mrr") or 0) if hybrid else 0
     fts_mrr = float(fts.get("mrr") or 0) if fts else 0
+    semantic = (routed.get("metrics_by_question_type") or {}).get("semantic_lookup") or {}
     default_recommendation = (
         "yes, as a deterministic policy layer"
         if routed_mrr >= hybrid_mrr and routed_fp <= hybrid_fp
@@ -1165,8 +1283,10 @@ def format_routed_recommendation(metrics_by_retriever: dict[str, dict[str, Any] 
         f"- routed vs hybrid MRR: {routed_mrr} vs {hybrid_mrr}.",
         f"- routed vs FTS MRR: {routed_mrr} vs {fts_mrr}.",
         f"- routing accuracy: {routed.get('routing_accuracy')}.",
+        f"- routing fallback count: {routed.get('routing_fallback_count')}.",
+        f"- semantic_lookup MRR after routing: {semantic.get('mrr')}.",
         "- keep FTS-first for exact_lookup, document_lookup, and setup_usage.",
-        "- keep vector-first for broad semantic_lookup, with FTS fallback during eval.",
+        "- route semantic_lookup through hybrid by default until vector scoring is calibrated.",
         "- keep hybrid for comparison, cross_doc_summary, risk_trace, and rejection_candidate.",
         "- do not enter Agentic Retrieval until Answer + Citation Eval is added.",
     ]

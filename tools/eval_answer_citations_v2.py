@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,11 +14,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from kb_harness.io_utils import write_json, write_jsonl
+from kb_harness.io_utils import read_jsonl, write_json, write_jsonl
 from kb_harness.log_utils import safe_log_tool_result
 from kb_harness.path_utils import resolve_path, resolve_workspace, workspace_join
 from kb_harness.tool_result import build_tool_result, utc_now
-from tools.analyze_weak_support import analyze_weak_support, render_weak_support_report
+from tools.analyze_weak_support import analyze_weak_support, compute_weak_support_metrics, render_weak_support_report
 from tools.eval_answer_citations import evaluate_answer_citations
 
 TOOL_NAME = "eval_answer_citations_v2.py"
@@ -30,9 +31,11 @@ def main() -> int:
     parser.add_argument("--answer-results", default="evals/answer_results.jsonl")
     parser.add_argument("--repaired-answer-results", default="evals/repaired_answer_results.jsonl")
     parser.add_argument("--evidence-results", default="evals/evidence_verification_results.jsonl")
+    parser.add_argument("--weak-support-analysis")
     parser.add_argument("--questions", required=True)
     parser.add_argument("--rejection-questions", required=True)
     parser.add_argument("--chunks", default="chunks/chunks.jsonl")
+    parser.add_argument("--output-prefix", default="answer_citation_eval_v2")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -41,14 +44,20 @@ def main() -> int:
     answer_path = resolve_workspace_input_path(workspace, args.answer_results)
     repaired_path = resolve_workspace_input_path(workspace, args.repaired_answer_results)
     evidence_path = resolve_workspace_input_path(workspace, args.evidence_results)
+    weak_support_path = resolve_optional_workspace_input_path(workspace, args.weak_support_analysis)
     chunks_path = resolve_workspace_input_path(workspace, args.chunks)
     questions_path = resolve_workspace_input_path(workspace, args.questions)
     rejection_path = resolve_workspace_input_path(workspace, args.rejection_questions)
-    results_path = workspace_join(workspace, "evals/answer_citation_eval_v2_results.jsonl")
-    metrics_path = workspace_join(workspace, "evals/answer_citation_eval_v2_metrics.json")
-    report_path = workspace_join(workspace, "evals/answer_citation_eval_v2_report.md")
-    weak_output_path = workspace_join(workspace, "evals/weak_support_analysis.jsonl")
-    weak_report_path = workspace_join(workspace, "evals/weak_support_analysis_report.md")
+    output_prefix = sanitize_output_prefix(args.output_prefix)
+    results_path = workspace_join(workspace, f"evals/{output_prefix}_results.jsonl")
+    metrics_path = workspace_join(workspace, f"evals/{output_prefix}_metrics.json")
+    report_path = workspace_join(workspace, f"evals/{output_prefix}_report.md")
+    if output_prefix == "answer_citation_eval_v2":
+        weak_output_path = workspace_join(workspace, "evals/weak_support_analysis.jsonl")
+        weak_report_path = workspace_join(workspace, "evals/weak_support_analysis_report.md")
+    else:
+        weak_output_path = workspace_join(workspace, f"evals/{output_prefix}_weak_support_analysis.jsonl")
+        weak_report_path = workspace_join(workspace, f"evals/{output_prefix}_weak_support_analysis_report.md")
 
     try:
         bundle = evaluate_answer_citations_v2(
@@ -56,6 +65,7 @@ def main() -> int:
             answer_path=answer_path,
             repaired_path=repaired_path,
             evidence_path=evidence_path,
+            weak_support_path=weak_support_path,
             chunks_path=chunks_path,
             questions_path=questions_path,
             rejection_path=rejection_path,
@@ -78,6 +88,7 @@ def main() -> int:
                 str(answer_path),
                 str(repaired_path),
                 str(evidence_path),
+                *( [str(weak_support_path)] if weak_support_path else [] ),
                 str(chunks_path),
                 str(questions_path),
                 str(rejection_path),
@@ -102,6 +113,7 @@ def main() -> int:
                 str(answer_path),
                 str(repaired_path),
                 str(evidence_path),
+                *( [str(weak_support_path)] if weak_support_path else [] ),
                 str(chunks_path),
                 str(questions_path),
                 str(rejection_path),
@@ -122,6 +134,7 @@ def evaluate_answer_citations_v2(
     answer_path: Path,
     repaired_path: Path,
     evidence_path: Path,
+    weak_support_path: Path | None,
     chunks_path: Path,
     questions_path: Path,
     rejection_path: Path,
@@ -138,7 +151,8 @@ def evaluate_answer_citations_v2(
         questions_path=questions_path,
         rejection_path=rejection_path,
     )
-    weak_support = analyze_weak_support(
+    weak_support = load_or_analyze_weak_support(
+        weak_support_path=weak_support_path,
         evidence_path=evidence_path,
         answer_path=answer_path,
         chunks_path=chunks_path,
@@ -158,6 +172,37 @@ def evaluate_answer_citations_v2(
         "after": after,
         "weak_support": weak_support,
     }
+
+
+def load_or_analyze_weak_support(
+    *,
+    weak_support_path: Path | None,
+    evidence_path: Path,
+    answer_path: Path,
+    chunks_path: Path,
+) -> dict[str, Any]:
+    if not weak_support_path:
+        return analyze_weak_support(
+            evidence_path=evidence_path,
+            answer_path=answer_path,
+            chunks_path=chunks_path,
+        )
+    rows = [normalize_weak_support_row(row) for row in read_jsonl(weak_support_path)]
+    return {
+        "results": rows,
+        "metrics": compute_weak_support_metrics(rows),
+    }
+
+
+def normalize_weak_support_row(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(row)
+    if normalized.get("calibrated_weak_support_reason"):
+        normalized["weak_support_reason"] = normalized.get("calibrated_weak_support_reason")
+    if normalized.get("calibrated_risk_level"):
+        normalized["risk_level"] = normalized.get("calibrated_risk_level")
+    if normalized.get("action"):
+        normalized["recommended_action"] = normalized.get("action")
+    return normalized
 
 
 def build_question_comparison_results(before_results: list[dict[str, Any]], after_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -390,6 +435,17 @@ def resolve_workspace_input_path(workspace: Path, value: str | Path) -> Path:
     if workspace_path.exists() or not (Path.cwd() / path).exists():
         return workspace_path
     return resolve_path(path)
+
+
+def resolve_optional_workspace_input_path(workspace: Path, value: str | Path | None) -> Path | None:
+    if not value:
+        return None
+    return resolve_workspace_input_path(workspace, value)
+
+
+def sanitize_output_prefix(value: str) -> str:
+    prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "answer_citation_eval_v2")).strip("._-")
+    return prefix or "answer_citation_eval_v2"
 
 
 if __name__ == "__main__":

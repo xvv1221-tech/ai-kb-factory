@@ -75,6 +75,52 @@ class AnswerCitationEvalV2Test(unittest.TestCase):
             self.assertFalse(metrics["demo_safe_policy"]["demo_safe_candidate"])
             self.assertIn("high_risk_weak_support_zero", metrics["demo_safe_policy"]["blockers"])
 
+    def test_calibrated_weak_support_can_clear_demo_safe_blocker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            make_workspace(workspace, high_risk_weak=True)
+            write_jsonl(
+                workspace / "evals/weak_support_calibration_results.jsonl",
+                [
+                    {
+                        "question_id": "gq_001",
+                        "claim_id": "gq_001_claim_001",
+                        "weak_support_reason": "valid_but_rule_too_strict",
+                        "calibrated_weak_support_reason": "valid_but_rule_too_strict",
+                        "risk_level": "low",
+                        "calibrated_risk_level": "low",
+                        "action": "keep",
+                        "calibration_status": "accepted",
+                    }
+                ],
+            )
+
+            completed = run_tool(
+                "eval_answer_citations_v2.py",
+                "--workspace",
+                str(workspace),
+                "--answer-results",
+                "evals/answer_results.jsonl",
+                "--repaired-answer-results",
+                "evals/repaired_answer_results.jsonl",
+                "--evidence-results",
+                "evals/evidence_verification_results.jsonl",
+                "--weak-support-analysis",
+                "evals/weak_support_calibration_results.jsonl",
+                "--questions",
+                "evals/expanded_golden_questions.jsonl",
+                "--rejection-questions",
+                "evals/expanded_rejection_questions.jsonl",
+                "--output-prefix",
+                "answer_citation_eval_v2_calibrated",
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            metrics = read_json(workspace / "evals/answer_citation_eval_v2_calibrated_metrics.json")
+            self.assertTrue(metrics["demo_safe_policy"]["demo_safe_candidate"])
+            self.assertEqual(metrics["high_risk_weak_support_count"], 0)
+            self.assertTrue((workspace / "evals/answer_citation_eval_v2_calibrated_report.md").exists())
+
 
 def make_workspace(workspace: Path, *, high_risk_weak: bool) -> None:
     (workspace / "chunks").mkdir(parents=True)

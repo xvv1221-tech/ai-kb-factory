@@ -1,0 +1,51 @@
+model:
+  default: mimo-v2.5-pro
+  provider: xiaomi
+  base_url: https://api.xiaomimimo.com/v1
+providers: []
+toolsets: '[]'
+agent:
+  reasoning_effort: xhigh
+moa:
+  default_preset: tri-model
+  presets:
+    tri-model:
+      enabled: true
+      reference_temperature: 0.6
+      aggregator_temperature: 0.4
+      reference_max_tokens: 600
+      max_tokens: 4096
+      reference_models:
+        - provider: deepseek
+          model: deepseek-v4-pro
+        - provider: xiaomi
+          model: mimo-v2.5-pro
+      aggregator:
+        provider: deepseek
+        model: deepseek-v4-pro
+command_allowlist:
+  - execute_code
+_config_version: 33
+platform_toolsets:
+  cli:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - context_engine
+    - cronjob
+    - delegation
+    - file
+    - homeassistant
+    - image_gen
+    - kanban
+    - memory
+    - session_search
+    - skills
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web

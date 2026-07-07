@@ -44,7 +44,9 @@ def main() -> int:
     results_path = workspace_join(workspace, "retrieval/routed_results.jsonl")
     try:
         route = classify_query_type(args.query)
-        chunks, embedding_by_chunk, manifest = load_vector_index(workspace)
+        chunks = []
+        embedding_by_chunk = {}
+        manifest = {}
         query_vectors = {}
         query_embedding_info = {
             "query_embedding_mode": "not_required",
@@ -55,6 +57,7 @@ def main() -> int:
             "query_embedding_cache_misses": 0,
         }
         if route.retriever in {"vector", "hybrid"}:
+            chunks, embedding_by_chunk, manifest = load_vector_index(workspace)
             query_vectors, query_embedding_info = build_query_vectors(
                 workspace,
                 manifest,

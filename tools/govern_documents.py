@@ -16,6 +16,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from kb_harness.config_loader import load_config
+from kb_harness.io_utils import read_json
+import yaml
 from kb_harness.inventory_utils import inventory_by_file_id, inventory_files
 from kb_harness.io_utils import read_json, read_jsonl, write_jsonl
 from kb_harness.llm_gateway import LLMGateway, LLMGatewayError
@@ -122,6 +124,8 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
+        import traceback as _tb
+        _tb.print_exc(file=sys.stderr)
         result = build_tool_result(
             tool_name=TOOL_NAME,
             stage_id=STAGE_ID,
@@ -152,6 +156,7 @@ def govern_workspace(
     pages_by_file = load_pages_by_file(workspace)
     structures_by_file = load_structures_by_file(workspace)
     blocked_file_ids = load_blocked_file_ids(workspace)
+    l1_dedupe_skip, l2_dedupe_skip = load_dedupe_skip_ids(workspace)
     metadata: list[dict[str, Any]] = []
     facts: list[dict[str, Any]] = []
     relations: list[dict[str, Any]] = []
@@ -163,6 +168,7 @@ def govern_workspace(
     errors: list[dict[str, Any]] = []
     llm_attempted = 0
     llm_skipped_sensitive = 0
+    llm_skipped_dedupe = 0
     llm_skipped_vision = 0
     llm_failed = 0
 
@@ -175,6 +181,16 @@ def govern_workspace(
             record = skipped_record(item, "skipped_sensitive", "blocked sensitive hit")
             metadata.append(record)
             review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason="blocked sensitive hit", status="blocked", confidence=0.0))
+            continue
+        if file_id in l1_dedupe_skip:
+            llm_skipped_dedupe += 1
+            record = skipped_record(item, "skipped_duplicate", "L1 confirmed duplicate (same sha256)")
+            metadata.append(record)
+            continue
+        if file_id in l2_dedupe_skip:
+            llm_skipped_dedupe += 1
+            record = skipped_record(item, "skipped_older_version", "L2 older version of same file")
+            metadata.append(record)
             continue
         if structure.get("requires_vision"):
             llm_skipped_vision += 1
@@ -276,6 +292,7 @@ def govern_workspace(
             "files_seen": len(supported_files),
             "files_governed": sum(1 for item in metadata if item.get("governance_status") == "governed"),
             "files_skipped_sensitive": llm_skipped_sensitive,
+        "files_skipped_dedupe": llm_skipped_dedupe,
             "files_skipped_requires_vision": llm_skipped_vision,
             "files_llm_failed": llm_failed,
             "llm_attempted": llm_attempted,
@@ -309,6 +326,26 @@ def load_blocked_file_ids(workspace: Path) -> set[str]:
             if hit.get("severity") == "blocked" or hit.get("action") == "block":
                 blocked.add(str(hit.get("file_id")))
     return blocked
+
+
+def load_dedupe_skip_ids(workspace: Path) -> tuple[set[str], set[str]]:
+    """Read duplicate_report.jsonl. Returns (l1_skip_ids, l2_skip_ids).
+    L1: confirmed duplicates (same sha256) -> skip entirely.
+    L2: high-confidence versions -> skip older, keep newest.
+    """
+    l1_skip: set[str] = set()
+    l2_skip: set[str] = set()
+    dup_path = workspace_join(workspace, "review/duplicate_report.jsonl")
+    for rec in read_jsonl(dup_path):
+        level = str(rec.get("level", ""))
+        fid = str(rec.get("file_id", ""))
+        if not fid:
+            continue
+        if level == "L1" or rec.get("action") == "skip":
+            l1_skip.add(fid)
+        elif level == "L2" or rec.get("action") == "skip_older":
+            l2_skip.add(fid)
+    return l1_skip, l2_skip
 
 
 def ensure_sensitive_scans_completed(workspace: Path) -> None:
@@ -366,10 +403,33 @@ def build_payload(item: dict[str, Any], pages: list[dict[str, Any]], text: str, 
     }
 
 
+def load_ontology(workspace: Path) -> dict[str, Any]:
+    """Load seed ontology, returns empty dict if not found."""
+    for p in [workspace_join(workspace, "configs/seed_ontology.yaml"),
+              REPO_ROOT / "configs/seed_ontology.yaml"]:
+        if p.exists():
+            try:
+                with open(p) as f:
+                    return yaml.safe_load(f) or {}
+            except Exception:
+                pass
+    return {}
+
 def build_messages(payload: dict[str, Any], *, task: str) -> list[dict[str, str]]:
     system = (
         "你是数字知识工程师的资料治理工具。只输出 JSON 对象，不输出 Markdown。"
         "字段必须包含 category_level1/category_level2/summary/tags/entities/confidence/evidence。"
+        "\n=== 实体类型 ===\n"
+        "ENT_COMPANY:企业 ENT_STANDARD:标准 ENT_PRODUCT:产品 ENT_MATERIAL:材料 "
+        "ENT_PROCESS:工艺 ENT_EQUIPMENT:设备 ENT_PERSON:人员 ENT_PATENT:专利 "
+        "ENT_CERTIFICATION:认证 ENT_AWARD:奖项 ENT_LOCATION:地点 ENT_TIME:时间\n"
+        "=== 关系类型 ===\n"
+        "REL_MANUFACTURES | REL_USES_MATERIAL | REL_HAS_SPEC | REL_COMPLIES_WITH | "
+        "REL_HOLDS_PATENT | REL_HAS_CERTIFICATION | REL_APPLIES_FOR | REL_DEVELOPS | "
+        "REL_HAS_CUSTOMER | REL_LOCATED_IN | REL_PART_OF | REL_TESTED_WITH\n"
+        "=== 规则 ===\n"
+        "标准号→ENT_STANDARD 专利号→ENT_PATENT 技术参数→REL_HAS_SPEC "
+        "日期→ENT_TIME entities须含type字段 relations须含predicate字段\n"
     )
     user = (
         f"任务: {task}\n"
@@ -439,7 +499,7 @@ def governance_record_from_llm(item: dict[str, Any], pages: list[dict[str, Any]]
         "category_level2": category_level2,
         "summary": summary,
         "tags": normalize_string_list(data.get("tags")),
-        "entities": normalize_string_list(data.get("entities")),
+        "entities": normalize_typed_entities(data.get("entities")),
         "confidence": confidence,
         "evidence": normalize_evidence(data.get("evidence"), default_page=pages[0].get("page_no", 1)),
         "need_human_review": False,
@@ -452,6 +512,25 @@ def governance_record_from_llm(item: dict[str, Any], pages: list[dict[str, Any]]
         "generated_at": utc_now(),
     }
 
+
+def normalize_typed_entities(value: Any) -> list[dict[str, Any]]:
+    """Preserve typed entity objects, normalize strings to {name, type:unknown}."""
+    result = []
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                ent = {"name": str(item.get("name", item.get("entity", ""))).strip(),
+                       "type": str(item.get("type", item.get("entity_type", "unknown"))).strip()}
+                if ent["name"]:
+                    result.append(ent)
+            elif isinstance(item, str):
+                result.append({"name": item.strip(), "type": "unknown"})
+    elif isinstance(value, dict):
+        ent = {"name": str(value.get("name", value.get("entity", ""))).strip(),
+               "type": str(value.get("type", value.get("entity_type", "unknown"))).strip()}
+        if ent["name"]:
+            result.append(ent)
+    return result
 
 def normalize_string_list(value: Any) -> list[str]:
     items: list[Any]

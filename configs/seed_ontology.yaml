@@ -1,0 +1,229 @@
+# 索密克汽车零部件制造 — Seed Ontology v1.0
+# 用于 Stage 5 治理时约束 LLM 分类、实体抽取、事实结构化
+
+ontology:
+  version: "1.0"
+  domain: "汽车零部件制造与标准化"
+  
+  # ========== 实体类型 ==========
+  entity_types:
+    - id: ENT_COMPANY
+      label: "企业"
+      description: "汽车零部件制造商、客户、供应商、认证机构"
+      examples: ["索密克汽车配件有限公司", "吉利集团", "大众"]
+      
+    - id: ENT_STANDARD  
+      label: "标准"
+      description: "国家标准、行业标准、团体标准、企业标准"
+      examples: ["QC/T 648-2015", "T/ZZB 3983-2025", "GB/T 3077"]
+      
+    - id: ENT_PRODUCT
+      label: "产品"
+      description: "汽车零部件产品线、总成、组件"
+      examples: ["转向拉杆总成", "铝合金三角臂", "球头销总成"]
+      
+    - id: ENT_MATERIAL
+      label: "材料"
+      description: "原材料、辅料、摩擦材料"
+      examples: ["合金钢", "POM聚甲醛", "铝合金6061"]
+      
+    - id: ENT_PROCESS
+      label: "工艺"
+      description: "制造工艺、加工方法"
+      examples: ["热锻", "冷挤压", "电泳涂装", "冲压焊接"]
+      
+    - id: ENT_EQUIPMENT
+      label: "设备"
+      description: "生产设备、检测设备、试验设备"
+      examples: ["三坐标测量仪", "疲劳试验机", "工业机器人"]
+      
+    - id: ENT_PERSON
+      label: "人员"
+      description: "发明人、技术负责人、法定代表人"
+      examples: ["沈百庆", "朱惠全", "祁建良"]
+      
+    - id: ENT_PATENT
+      label: "专利"
+      description: "发明专利、实用新型专利"
+      examples: ["ZL201811246042.8"]
+      
+    - id: ENT_CERTIFICATION
+      label: "认证/资质"
+      description: "体系认证、产品认证、企业资质"
+      examples: ["IATF16949", "ISO 14001", "高新技术企业"]
+      
+    - id: ENT_AWARD
+      label: "奖项/荣誉"
+      description: "政府奖项、行业荣誉、评选项目"
+      examples: ["知识产权奖", "单项冠军", "未来工厂试点"]
+      
+    - id: ENT_LOCATION
+      label: "地点"
+      description: "公司地址、生产基地、政府部门所在地"
+      examples: ["绍兴市柯桥区", "浙江省"]
+      
+    - id: ENT_PROJECT
+      label: "项目"
+      description: "申报项目、建设项目、研发项目"
+      examples: ["未来工厂试点", "浙江制造标准制定"]
+      
+    - id: ENT_TIME
+      label: "时间"
+      description: "重要日期、时间点、周期"
+      examples: ["2025-12-31", "10年/10万公里"]
+
+  # ========== 关系类型 ==========
+  relations:
+    - id: REL_MANUFACTURES
+      label: "制造"
+      description: "企业生产产品"
+      domain: ENT_COMPANY
+      range: ENT_PRODUCT
+      example: "索密克 制造 转向拉杆总成"
+      
+    - id: REL_USES_MATERIAL
+      label: "使用材料"
+      description: "产品使用材料"
+      domain: ENT_PRODUCT
+      range: ENT_MATERIAL
+      example: "球头销 使用 合金钢"
+      
+    - id: REL_USES_PROCESS
+      label: "采用工艺"
+      description: "产品采用工艺"
+      domain: ENT_PRODUCT
+      range: ENT_PROCESS
+      example: "铝合金三角臂 采用 热锻"
+      
+    - id: REL_HAS_SPEC
+      label: "技术指标"
+      description: "产品/材料的技术参数"
+      domain: [ENT_PRODUCT, ENT_MATERIAL]
+      range: literal
+      example: "球头销 屈服强度 ≥720 MPa"
+      
+    - id: REL_COMPLIES_WITH
+      label: "符合标准"
+      description: "产品/工艺符合标准"
+      domain: [ENT_PRODUCT, ENT_PROCESS]
+      range: ENT_STANDARD
+      example: "转向拉杆总成 符合 QC/T 648-2015"
+      
+    - id: REL_HOLDS_PATENT
+      label: "持有专利"
+      description: "企业/个人持有专利"
+      domain: [ENT_COMPANY, ENT_PERSON]
+      range: ENT_PATENT
+      example: "沈百庆 持有 ZL201811246042.8"
+      
+    - id: REL_PATENT_COVERS
+      label: "专利覆盖"
+      description: "专利保护产品/工艺"
+      domain: ENT_PATENT
+      range: [ENT_PRODUCT, ENT_PROCESS]
+      example: "ZL201811246042.8 覆盖 汽车摆臂"
+      
+    - id: REL_HAS_CERTIFICATION
+      label: "持有认证"
+      description: "企业/产品持有认证"
+      domain: [ENT_COMPANY, ENT_PRODUCT]
+      range: ENT_CERTIFICATION
+      example: "索密克 持有 IATF16949"
+      
+    - id: REL_APPLIES_FOR
+      label: "申报"
+      description: "企业申报奖项/项目"
+      domain: ENT_COMPANY
+      range: [ENT_AWARD, ENT_PROJECT]
+      example: "索密克 申报 知识产权奖"
+      
+    - id: REL_HAS_CUSTOMER
+      label: "客户"
+      description: "企业的客户关系"
+      domain: ENT_COMPANY
+      range: ENT_COMPANY
+      example: "索密克 配套 吉利集团"
+      
+    - id: REL_LOCATED_IN
+      label: "位于"
+      description: "实体所在地"
+      domain: [ENT_COMPANY]
+      range: ENT_LOCATION
+      example: "索密克 位于 绍兴市柯桥区"
+      
+    - id: REL_PART_OF
+      label: "属于"
+      description: "层级关系：部件属于总成"
+      domain: [ENT_PRODUCT, ENT_PROCESS]
+      range: [ENT_PRODUCT]
+      example: "球头销 属于 转向拉杆总成"
+      
+    - id: REL_DEVELOPS
+      label: "起草/制定"
+      description: "企业或个人参与标准制定"
+      domain: [ENT_COMPANY, ENT_PERSON]
+      range: ENT_STANDARD
+      example: "索密克 起草 T/ZZB 3983-2025"
+      
+    - id: REL_TESTED_WITH
+      label: "使用设备检测"
+      description: "产品/材料检测所用设备"
+      domain: [ENT_PRODUCT, ENT_MATERIAL]
+      range: ENT_EQUIPMENT
+      example: "球接头 检测用 三坐标测量仪"
+
+  # ========== 分类体系 ==========
+  taxonomy:
+    - category: "标准规范"
+      subcategories: ["国家标准", "行业标准", "团体标准", "浙江制造标准", "国际标准"]
+      keywords: ["GB", "GB/T", "QC/T", "T/ZZB", "ISO", "IATF", "标准", "规范", "导则"]
+      
+    - category: "产品资料"
+      subcategories: ["转向系统", "悬架系统", "控制臂", "球头球销", "铝合金产品"]
+      keywords: ["转向拉杆", "悬架", "摆臂", "控制臂", "三角臂", "球头", "球销", "铝合金"]
+      
+    - category: "工艺资料"
+      subcategories: ["锻造", "铸造", "冲压", "焊接", "涂装", "热处理", "机加工", "组装"]
+      keywords: ["热锻", "冷锻", "冷挤压", "冲压", "焊接", "电泳", "涂装", "热处理", "切削"]
+      
+    - category: "项目资料"
+      subcategories: ["政策申报", "奖项申请", "试点申报", "立项材料"]
+      keywords: ["申报", "申请", "试点", "立项", "推荐", "答辩"]
+      
+    - category: "质量资料"
+      subcategories: ["认证体系", "检测报告", "试验报告", "质量承诺"]
+      keywords: ["认证", "检测", "试验", "测试", "质量", "IATF", "ISO"]
+      
+    - category: "客户资料"
+      subcategories: ["整车厂客户", "底盘客户", "新能源客户", "外资客户"]
+      keywords: ["客户", "配套", "主机厂", "供货", "市场份额"]
+      
+    - category: "研发项目资料"
+      subcategories: ["企业研究院", "产学研", "技术开发"]
+      keywords: ["研究院", "研发", "绍兴文理", "浙江工业", "产学研"]
+      
+    - category: "获奖证书"
+      subcategories: ["专利证书", "荣誉证书", "资质证书"]
+      keywords: ["证书", "专利号", "授权", "荣誉", "颁发"]
+
+  # ========== 约束规则 ==========
+  constraints:
+    - "标准号必须标注为 ENT_STANDARD"
+    - "专利号必须以 ENT_PATENT 标注，并关联发明人 ENT_PERSON"
+    - "技术参数必须抽取为 REL_HAS_SPEC 关系，记录数值和单位"
+    - "同一文档如同时包含标准和产品，优先以标准为分类依据"
+    - "遇到时间信息（日期/周期）必须标注为 ENT_TIME"
+    - "企业名称首次出现时必须标注为 ENT_COMPANY"
+
+  # ========== 时间模式 ==========
+  time_patterns:
+    - pattern: "\\d{4}年\\d{1,2}月\\d{1,2}日"
+      label: "完整日期"
+    - pattern: "\\d{4}年\\d{1,2}月"
+      label: "年月"
+    - pattern: "\\d{4}年"
+      label: "年份"
+    - pattern: "\\d+年/\\d+万公里"
+      label: "质保期限"
+    - pattern: "\\d{4}\\.\\d{1,2}\\s*-\\s*\\d{4}\\.\\d{1,2}"
+      label: "建设周期"

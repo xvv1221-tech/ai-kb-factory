@@ -313,23 +313,74 @@ def build_fts_search_text(chunk: dict[str, Any]) -> str:
 
 
 def build_fts_match_query(query: str) -> str:
-    terms = []
-    for term in tokenize(query):
-        if re.search(r"[\u4e00-\u9fff]", term):
-            terms.extend(cjk_ngrams(term))
+    """Build FTS5 MATCH query from user input. Handles CJK, special chars, and mixed queries."""
+    if not query or not query.strip():
+        return ""
+    
+    query = query.strip()
+    
+    # P0: Number+unit pre-processing
+    # Chinese measurement: "57条线" → "57条" (keep num+unit, drop trailing noise)
+    query = re.sub(r'(\d+)(条|台套|台|套|次|件|种|个|项|批|辆|家)\S*', r'\1 \2 ', query)
+    # Chinese magnitude: "200万次" → "200万 次"
+    query = re.sub(r'(\d+)([万千百亿])([条台套次件种个项批辆家])?', r'\1\2 \3 ', query)
+    # English unit: "720MPa" → "720 MPa"  
+    query = re.sub(r'(\d+)([A-Za-z]+(?:/[A-Za-z]+)*)', r'\1 \2', query)
+    # Normalize: "≥720" → "720", "50%" → "50"
+    query = re.sub(r'[≥≤<>%]', ' ', query)
+    # Year ranges: "2025-2029" → "2025 2029"
+    query = re.sub(r'(\d{4})-(\d{4})', r'\1 \2', query)
+    
+    FTS5_SPECIAL = re.compile(r'[/.()[\]{}"~*?:^#@&!]')
+    HAS_CJK = bool(re.search(r"[\u4e00-\u9fff]", query))
+    
+    # Split into space-separated segments
+    segments = query.split()
+    if not segments:
+        segments = [query]
+    
+    # For single-segment queries: simple quoting
+    if len(segments) == 1:
+        return quote_fts_term(segments[0])
+    
+    # Multi-segment: quote each and AND together
+    # For CJK queries, each segment is a word; for ASCII with special chars, each is a code
+    quoted = []
+    for seg in segments:
+        # If segment has FTS5 special chars, quote it
+        if FTS5_SPECIAL.search(seg):
+            quoted.append(quote_fts_term(seg))
+        elif HAS_CJK and re.search(r"[\u4e00-\u9fff]", seg):
+            # CJK segment without special chars
+            quoted.append(quote_fts_term(seg))
         else:
-            terms.append(term)
-    if re.search(r"[\u4e00-\u9fff]", query):
-        terms.extend(cjk_ngrams(query))
-    deduped = []
-    seen = set()
-    for term in terms:
-        normalized = term.strip().lower()
-        if len(normalized) < 2 or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return " OR ".join(quote_fts_term(term) for term in deduped[:64])
+            # Pure ASCII/numbers without special chars
+            quoted.append(quote_fts_term(seg))
+    
+    if not quoted:
+        return ""
+    
+    # Filter out ultra-common single-char terms (FTS5 noise)
+    # But keep them when preceded by a number (e.g., "200家" → keep "家")
+    COMMON_SINGLE = {'次', '年', '月', '日', '元', '万', '亿', '个', '条', '台', '套', '件', '种', '项', '批', '辆'}
+    filtered = []
+    for q in quoted:
+        # If it's a quoted single CJK char that's ultra-common, skip unless alone
+        inner = q.strip('"')
+        if len(inner) == 1 and inner in COMMON_SINGLE and len(quoted) > 1:
+            # Keep unit words when preceded by a number in adjacent segment
+            idx = filtered.__len__() if 'filtered' in dir() else 0
+            if idx > 0 and __import__('re').search(r'\d', filtered[-1].strip('"')):
+                pass  # keep this unit word
+            else:
+                continue
+        filtered.append(q)
+    
+    if not filtered:
+        return quoted[0]  # Keep at least one term
+    
+    # Use AND for multi-segment (all terms must appear)
+    return " AND ".join(filtered)
 
 
 def cjk_ngrams(text: str) -> list[str]:

@@ -191,9 +191,9 @@ def classify_query_type(
     if not matches:
         return QueryRoute(
             query_type="unknown",
-            retriever="hybrid",
+            retriever="fts",
             confidence=0.35,
-            reason="No deterministic routing rule matched; using hybrid as a conservative fallback.",
+            reason="No deterministic routing rule matched; using FTS as safe default (fast, no embedding required).",
             matched_rules=[],
         )
 

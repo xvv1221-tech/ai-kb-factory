@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +42,11 @@ ANSWER_SCHEMA: dict[str, Any] = {
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate retrieval-grounded answers with citations.")
+    parser = argparse.ArgumentParser(description="Generate cited answers from retrieval results.")
     parser.add_argument("--workspace", required=True)
-    parser.add_argument("--questions", required=True)
-    parser.add_argument("--rejection-questions", required=True)
+    parser.add_argument("--questions", help="Path to questions JSONL (required unless --question is used)")
+    parser.add_argument("--rejection-questions", help="Path to rejection questions JSONL")
+    parser.add_argument("--question", help="Single question to answer (writes temp JSONL, no rejection questions needed)")
     parser.add_argument("--retriever", choices=sorted(SUPPORTED_RETRIEVERS), default="routed")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--provider", default=None)
@@ -55,8 +58,30 @@ def main() -> int:
 
     started_at = utc_now()
     workspace = resolve_workspace(args.workspace)
-    questions_path = resolve_path(args.questions)
-    rejection_path = resolve_path(args.rejection_questions)
+    
+    # Handle --question: write temp file
+    import tempfile
+    temp_questions = None
+    temp_rejection = None
+    if args.question:
+        if args.questions:
+            parser.error("Cannot use both --questions and --question")
+        temp_questions = tempfile.NamedTemporaryFile(mode='w', suffix='.jsonl', delete=False)
+        json.dump({"question_id": "adhoc_001", "question": args.question, "question_type": "exact_lookup", "record_type": "golden"}, temp_questions)
+        temp_questions.close()
+        questions_path = Path(temp_questions.name)
+        
+        temp_rejection = tempfile.NamedTemporaryFile(mode='w', suffix='.jsonl', delete=False)
+        temp_rejection.close()
+        rejection_path = Path(temp_rejection.name)
+    else:
+        if not args.questions:
+            parser.error("Either --questions or --question is required")
+        questions_path = resolve_path(args.questions)
+        rejection_path = resolve_path(args.rejection_questions) if args.rejection_questions else None
+        if not rejection_path:
+            parser.error("--rejection-questions is required when using --questions")
+    
     output_path = workspace_join(workspace, "evals/answer_results.jsonl")
     try:
         bundle = generate_answer_bundle(
@@ -66,58 +91,60 @@ def main() -> int:
             retriever=args.retriever,
             top_k=args.top_k,
             mode=args.mode,
-            provider=args.provider,
-            max_llm_calls=args.max_llm_calls,
-            max_token_budget=args.max_token_budget,
+            provider_override=args.provider,
+            max_llm_calls=args.max_llm_calls or 200,
+            max_token_budget=args.max_token_budget or 1_000_000,
         )
-        warnings = []
-        if bundle["metrics"]["failed_count"]:
-            warnings.append(f"{bundle['metrics']['failed_count']} answer generations failed")
-
+        warnings = list(bundle.get("warnings", []) or [])
+        
+        # For single --question, print answer directly
+        if args.question and bundle.get("results"):
+            result = bundle["results"][0]
+            print(json.dumps({
+                "question": args.question,
+                "answer": result.get("final_answer", ""),
+                "citations": result.get("citations", []),
+                "status": result.get("status", "unknown"),
+            }, ensure_ascii=False, indent=2))
+        
         if args.dry_run:
             result = build_tool_result(
-                tool_name=TOOL_NAME,
-                stage_id=STAGE_ID,
-                started_at=started_at,
+                tool_name=TOOL_NAME, stage_id=STAGE_ID, started_at=started_at,
                 status="success_with_warnings" if warnings else "success",
                 input_paths=input_paths(workspace, questions_path, rejection_path),
-                output_paths=[],
-                metrics=bundle["metrics"] | {"dry_run": True},
+                output_paths=[], metrics=bundle.get("metrics", {}) | {"dry_run": True},
                 warnings=warnings + ["dry-run: no files written and no logs appended"],
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
-        write_jsonl(output_path, bundle["results"])
+        write_jsonl(output_path, bundle.get("results", []))
         result = build_tool_result(
-            tool_name=TOOL_NAME,
-            stage_id=STAGE_ID,
-            started_at=started_at,
+            tool_name=TOOL_NAME, stage_id=STAGE_ID, started_at=started_at,
             status="success_with_warnings" if warnings else "success",
             input_paths=input_paths(workspace, questions_path, rejection_path),
-            output_paths=[str(output_path)],
-            metrics=bundle["metrics"],
+            output_paths=[str(output_path)], metrics=bundle.get("metrics", {}),
             warnings=warnings,
         )
         safe_log_tool_result(workspace, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if result["status"] == "success" else 1
     except Exception as exc:
         result = build_tool_result(
-            tool_name=TOOL_NAME,
-            stage_id=STAGE_ID,
-            started_at=started_at,
+            tool_name=TOOL_NAME, stage_id=STAGE_ID, started_at=started_at,
             status="failed",
-            input_paths=input_paths(workspace, questions_path, rejection_path),
-            output_paths=[],
-            errors=[{"message": str(exc)}],
+            input_paths=input_paths(workspace, questions_path, rejection_path) if not args.question else [],
+            output_paths=[], errors=[{"message": str(exc)}],
             error_code="GENERATE_ANSWERS_FAILED",
         )
-        if workspace.exists():
-            safe_log_tool_result(workspace, result, dry_run=args.dry_run)
+        safe_log_tool_result(workspace, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1
-
+    finally:
+        if temp_questions:
+            os.unlink(temp_questions.name)
+        if temp_rejection:
+            os.unlink(temp_rejection.name)
 
 def generate_answer_bundle(
     *,

@@ -53,38 +53,50 @@ class EmbeddingGateway:
         self.require_real = bool(require_real or config.get("require_real_embedding", False))
         self.fallback_used = False
         if self.mode == "real" and (not self.api_key or not self.base_url or self.provider == "fake"):
-            reason = "real embedding mode requested but provider config or API key is unavailable"
+            reason = f"real embedding mode requested but config incomplete: provider={self.provider}, base_url={self.base_url}, api_key_set={bool(self.api_key)}, model={self.model}"
             if self.require_real or not self.fallback_to_mock:
                 raise RealEmbeddingRequiredError(reason)
             self._use_mock_fallback()
 
-    def embed(self, texts: list[str], *, task_type: str = "embedding") -> list[list[float]]:
+    def embed(self, texts: list[str], *, task_type: str = "embedding", batch_size: int = 32) -> list[list[float]]:
+        """Embed texts with automatic batching. Falls back to mock on failure unless require_real is set."""
         started_at = utc_now()
         input_tokens = sum(estimate_tokens(text) for text in texts)
+        
         if self.mode == "mock":
             vectors = [fake_embedding(text, dimensions=self.dimensions) for text in texts]
             self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status="success", error_code=None, started_at=started_at)
             return vectors
-        try:
-            vectors = self._embed_real(texts)
-            self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status="success", error_code=None, started_at=started_at)
-            return vectors
-        except Exception as exc:
-            if self.require_real or not self.fallback_to_mock:
-                self.log_call(
-                    task_type=task_type,
-                    input_tokens=input_tokens,
-                    output_tokens=0,
-                    status="failed",
-                    error_code=type(exc).__name__,
-                    started_at=started_at,
-                    error_message=str(exc),
-                )
-                raise RealEmbeddingRequiredError(str(exc)) from exc
+        
+        # Batch process to avoid payload size limits
+        all_vectors = []
+        batch_errors = 0
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i+batch_size]
+            try:
+                batch_vectors = self._embed_real(batch)
+                all_vectors.extend(batch_vectors)
+            except Exception as exc:
+                batch_errors += 1
+                if self.require_real or not self.fallback_to_mock:
+                    self.log_call(
+                        task_type=task_type, input_tokens=input_tokens, output_tokens=0,
+                        status="failed", error_code=type(exc).__name__,
+                        started_at=started_at, error_message=str(exc),
+                    )
+                    raise RealEmbeddingRequiredError(str(exc)) from exc
+                # Fallback: use mock vectors for this batch
+                batch_vectors = [fake_embedding(text, dimensions=self.dimensions) for text in batch]
+                all_vectors.extend(batch_vectors)
+        
+        if batch_errors > 0:
             self._use_mock_fallback()
-            vectors = [fake_embedding(text, dimensions=self.dimensions) for text in texts]
-            self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status="failed_fallback_mock", error_code=type(exc).__name__, started_at=started_at, error_message=str(exc))
-            return vectors
+            status = "failed_fallback_mock"
+        else:
+            status = "success"
+        
+        self.log_call(task_type=task_type, input_tokens=input_tokens, output_tokens=0, status=status, error_code=None, started_at=started_at)
+        return all_vectors
 
     def _embed_real(self, texts: list[str]) -> list[list[float]]:
         url = f"{str(self.base_url).rstrip('/')}/embeddings"
@@ -105,7 +117,7 @@ class EmbeddingGateway:
                     break
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+                raise RuntimeError(f"Embedding API error: HTTP {exc.code} from {self.base_url} (provider={self.provider}, model={self.model}). Response: {detail[:300]}") from exc
             except Exception as exc:
                 last_error = exc
                 if attempt >= self.max_retries:

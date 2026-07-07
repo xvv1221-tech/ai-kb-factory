@@ -90,16 +90,24 @@ def main() -> int:
 
 
 def detect(files: list[dict[str, Any]], metadata: list[dict[str, Any]], *, similarity_threshold: float) -> list[dict[str, Any]]:
+    """Detect duplicates and versions with tiered confidence levels.
+    
+    Returns records with 'level' field:
+      L1: confirmed duplicate (same sha256) → action='skip'
+      L2: high-confidence version (same filename + size diff <5%) → action='skip_older'  
+      L3: suspected version (similar filename) → action='review'
+      L4: low quality / unsupported → action='review'
+    """
     records: list[dict[str, Any]] = []
     metadata_by_file = {item.get("file_id"): item for item in metadata}
+    
+    # L1: exact sha256 duplicates
     by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in files:
-        by_hash[str(item.get("sha256"))].append(item)
-        if int(item.get("file_size", item.get("size", 0)) or 0) == 0:
-            records.append(make_record("low_quality", item, reason="zero byte file"))
-        if item.get("status") == "unsupported":
-            records.append(make_record("low_quality", item, reason="unsupported file type"))
-
+        sha = str(item.get("sha256", ""))
+        if sha:
+            by_hash[sha].append(item)
+    
     duplicate_group_index = 1
     duplicate_pairs: set[tuple[str, str]] = set()
     for digest, group in by_hash.items():
@@ -110,46 +118,82 @@ def detect(files: list[dict[str, Any]], metadata: list[dict[str, Any]], *, simil
         duplicate_group_index += 1
         for item in group[1:]:
             duplicate_pairs.add(tuple(sorted([str(canonical.get("file_id")), str(item.get("file_id"))])))
-            records.append(
-                {
-                    **make_record("duplicate", item, reason="same sha256", metadata=metadata_by_file.get(item.get("file_id"))),
-                    "group_id": group_id,
-                    "duplicate_of": canonical.get("file_id"),
-                    "sha256": digest,
-                }
-            )
-
+            records.append(make_record("duplicate", item, reason="same sha256",
+                level="L1", action="skip", group_id=group_id, duplicate_of=canonical.get("file_id"), sha256=digest,
+                metadata=metadata_by_file.get(item.get("file_id"))))
+    
     comparable = [item for item in files if item.get("status") == "supported"]
+    
+    # L2: same filename + similar size (high-confidence versions)
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in comparable:
+        name = item.get("file_name", "")
+        by_name[name].append(item)
+    
+    for name, group in by_name.items():
+        if len(group) <= 1:
+            continue
+        group.sort(key=lambda x: x.get("mtime", x.get("modified_at", "")), reverse=True)
+        newest = group[0]
+        newest_size = int(newest.get("file_size", newest.get("size", 0)) or 0)
+        for item in group[1:]:
+            item_size = int(item.get("file_size", item.get("size", 0)) or 0)
+            if newest_size > 0:
+                diff = abs(newest_size - item_size) / newest_size
+            else:
+                diff = 0
+            if diff < 0.05:
+                pair_key = tuple(sorted([str(newest.get("file_id")), str(item.get("file_id"))]))
+                if pair_key not in duplicate_pairs:
+                    duplicate_pairs.add(pair_key)
+                    records.append(make_record("high_confidence_version", item,
+                        reason=f"same filename, size diff {diff:.1%}",
+                        level="L2", action="skip_older",
+                        group_id=f"version_name_{name}",
+                        version_of=newest.get("file_id"),
+                        metadata=metadata_by_file.get(item.get("file_id"))))
+    
+    # L3: similar filename (suspected versions)
     for left_index, left in enumerate(comparable):
-        for right in comparable[left_index + 1 :]:
+        for right in comparable[left_index + 1:]:
             pair_key = tuple(sorted([str(left.get("file_id")), str(right.get("file_id"))]))
             if pair_key in duplicate_pairs:
                 continue
             score = difflib.SequenceMatcher(None, normalized_name(left), normalized_name(right)).ratio()
             if score >= similarity_threshold:
-                records.append(
-                    {
-                        **make_record("possible_version", right, reason="similar filename", metadata=metadata_by_file.get(right.get("file_id"))),
-                        "group_id": f"version_{left.get('file_id')}_{right.get('file_id')}",
-                        "possible_version_of": left.get("file_id"),
-                        "similarity": round(score, 4),
-                    }
-                )
+                duplicate_pairs.add(pair_key)
+                records.append(make_record("possible_version", right,
+                    reason="similar filename",
+                    level="L3", action="review",
+                    group_id=f"version_{left.get('file_id')}_{right.get('file_id')}",
+                    possible_version_of=left.get("file_id"),
+                    similarity=round(score, 4),
+                    metadata=metadata_by_file.get(right.get("file_id"))))
+    
+    # L4: low quality / unsupported (informational)
+    for item in files:
+        if int(item.get("file_size", item.get("size", 0)) or 0) == 0:
+            records.append(make_record("low_quality", item, reason="zero byte file", level="L4", action="review"))
+        if item.get("status") == "unsupported":
+            records.append(make_record("low_quality", item, reason="unsupported file type", level="L4", action="review"))
+    
     return records
 
-
-def make_record(issue_type: str, item: dict[str, Any], *, reason: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    return {
+def make_record(issue_type: str, item: dict[str, Any], *, reason: str, level: str = "L4", action: str = "review", metadata: dict[str, Any] | None = None, **extra) -> dict[str, Any]:
+    record = {
         "detected_at": utc_now(),
         "issue_type": issue_type,
+        "level": level,
         "file_id": item.get("file_id"),
         "source_file": item.get("source_path"),
         "relative_path": item.get("relative_path"),
         "file_name": item.get("file_name"),
         "reason": reason,
         "category": (metadata or {}).get("category"),
-        "action": "review",
+        "action": action,
     }
+    record.update(extra)
+    return record
 
 
 def normalized_name(item: dict[str, Any]) -> str:

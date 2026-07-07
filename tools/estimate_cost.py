@@ -44,8 +44,34 @@ def main() -> int:
             raise FileNotFoundError(f"Workspace does not exist: {workspace}")
         inventory = load_inventory(workspace)
         files = inventory.get("files", [])
+        
+        # Post-parse adjustment: count actually parsed files for more accurate estimate
+        parsed_pages_dir = workspace_join(workspace, "parsed/pages")
+        parsed_count = 0
+        if parsed_pages_dir.exists():
+            parsed_count = len(list(parsed_pages_dir.iterdir()))
+            if parsed_count > 0:
+                # Count files with actual text content (>100 bytes)
+                parsed_with_text = 0
+                for pf in parsed_pages_dir.iterdir():
+                    if pf.is_file() and pf.stat().st_size > 100:
+                        parsed_with_text += 1
+                parsed_count = parsed_with_text
         thresholds = read_json(REPO_ROOT / "configs/thresholds.json", default={}) or {}
         estimate = build_estimate(files, thresholds=thresholds, strategy=args.strategy)
+        if parsed_count > 0:
+            supported_total = estimate["summary"].get("files_supported", len(files))
+            ratio = parsed_count / max(supported_total, 1)
+            estimate["post_parse_estimate"] = {
+                "parsed_files_with_text": parsed_count,
+                "original_supported_estimate": supported_total,
+                "adjustment_ratio": round(ratio, 3),
+                "note": f"Based on actual parsed text files ({parsed_count}/{supported_total} = {ratio:.0%}). Original estimate assumed all supported files would parse."
+            }
+            # Adjust token/cost estimates proportionally
+            for key in ["estimated_tokens", "estimated_llm_calls"]:
+                if key in estimate["summary"]:
+                    estimate["summary"][f"adjusted_{key}"] = int(estimate["summary"][key] * ratio)
         warnings = list(estimate["warnings"])
 
         if args.dry_run:

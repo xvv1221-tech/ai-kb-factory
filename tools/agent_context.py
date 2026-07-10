@@ -153,17 +153,7 @@ def format_unified(workspace: Path) -> str:
         L.append(f"\n⚠️ 待审核: {ws['pending']} 条 (blocked: {ws['blocked']})")
     L.append("")
 
-    # ── L1.5: QUALITY ──
-    L.append("## 👥 协作与质量 — 事实分级")
-    total_f = sum(ft.values())
-    if total_f > 0:
-        facts_n = ft.get("fact", ft.get("fact_statement", 0))
-        L.append(f"- 🔵 事实: {facts_n} 条 ({facts_n*100//total_f}%) — 可引用")
-        L.append(f"- 🟡 判断: {ft.get('judgment',0)} 条 — 需标注倾向")
-        L.append(f"- ⚪ 观点: {ft.get('opinion',0)} 条 — 仅供参考")
-    else:
-        L.append("- 事实分级: 治理未启用 fact_type 标注，所有事实视为待验证")
-    L.append("")
+
 
     # ── L2: SESSION ──
     L.append(f"## 📝 工作日志 — {datetime.now(timezone.utc).isoformat()[:19]}Z")

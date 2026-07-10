@@ -51,7 +51,8 @@ GOVERNANCE_LLM_SCHEMA: dict[str, Any] = {
         "type": "object",
         "properties": {
             "statement": {"type": "string"},
-            "fact_type": {"type": "string", "enum": ["fact", "judgment", "opinion"]},
+            "fact_type": {"type": "string", "enum": ["problem_solution", "capability", "risk", "compliance", "performance"]},
+    "epistemic_type": {"type": "string", "enum": ["fact", "judgment", "opinion"]},
             "confidence": {"type": "number"}
         }
     }

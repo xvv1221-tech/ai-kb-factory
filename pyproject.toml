@@ -3,7 +3,8 @@ name = "ai-kb-factory-harness"
 version = "0.1.0"
 description = "AI knowledge-base factory harness."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "PyYAML>=6.0",]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

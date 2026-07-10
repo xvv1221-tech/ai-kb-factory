@@ -30,14 +30,14 @@ class ProviderResponse:
 class BaseLLMProvider:
     name = "base"
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True, extra_body: dict[str, Any] | None = None) -> ProviderResponse:
         raise NotImplementedError
 
 
 class FakeLLMProvider(BaseLLMProvider):
     name = "fake"
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True, extra_body: dict[str, Any] | None = None) -> ProviderResponse:
         prompt = "\n".join(message.get("content", "") for message in messages)
         if "ANSWER_CONTEXT_JSON:" in prompt:
             result = _fake_answer_generation(_extract_answer_context(prompt))

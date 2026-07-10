@@ -25,6 +25,8 @@ from kb_harness.log_utils import log_error_record, safe_log_tool_result
 from kb_harness.path_utils import resolve_workspace, workspace_join
 from kb_harness.text_utils import simple_summary, top_terms
 from kb_harness.tool_result import build_tool_result, utc_now
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 TOOL_NAME = "govern_documents.py"
 STAGE_ID = "stage_4_govern"
@@ -43,7 +45,17 @@ GOVERNANCE_LLM_SCHEMA: dict[str, Any] = {
         "entities": {},
         "confidence": {},
         "evidence": {},
-        "facts": {"type": "array"},
+        "facts": {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "statement": {"type": "string"},
+            "fact_type": {"type": "string", "enum": ["fact", "judgment", "opinion"]},
+            "confidence": {"type": "number"}
+        }
+    }
+},
         "relations": {"type": "array"},
         "industry_glossary": {"type": "array"},
         "high_value_extractions": {"type": "array"},
@@ -172,49 +184,50 @@ def govern_workspace(
     llm_skipped_vision = 0
     llm_failed = 0
 
+    # Pre-filter: handle skips without LLM
+    to_process = []
     for item in supported_files:
         file_id = str(item.get("file_id"))
         pages = pages_by_file.get(file_id, [])
         structure = structures_by_file.get(file_id, {})
         if file_id in blocked_file_ids:
             llm_skipped_sensitive += 1
-            record = skipped_record(item, "skipped_sensitive", "blocked sensitive hit")
-            metadata.append(record)
+            metadata.append(skipped_record(item, "skipped_sensitive", "blocked sensitive hit"))
             review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason="blocked sensitive hit", status="blocked", confidence=0.0))
             continue
         if file_id in l1_dedupe_skip:
             llm_skipped_dedupe += 1
-            record = skipped_record(item, "skipped_duplicate", "L1 confirmed duplicate (same sha256)")
-            metadata.append(record)
+            metadata.append(skipped_record(item, "skipped_duplicate", "L1 confirmed duplicate (same sha256)"))
             continue
         if file_id in l2_dedupe_skip:
             llm_skipped_dedupe += 1
-            record = skipped_record(item, "skipped_older_version", "L2 older version of same file")
-            metadata.append(record)
+            metadata.append(skipped_record(item, "skipped_older_version", "L2 older version of same file"))
             continue
         if structure.get("requires_vision"):
             llm_skipped_vision += 1
             reason = str(structure.get("vision_reason") or "requires vision review")
             record = skipped_record(item, "skipped_requires_vision", reason)
             record["requires_vision"] = True
-            record["vision_reason"] = reason
-            record["parse_quality_score"] = structure.get("parse_quality_score", 0.0)
-            metadata.append(record)
+            meta.append(record) if False else metadata.append(record)
             review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason=reason, status="skipped_requires_vision", confidence=0.0))
             vision_review_items.append(vision_review_item(item, structure, reason=reason))
             continue
         if not pages:
-            record = skipped_record(item, "parse_missing", "no parsed pages found")
-            metadata.append(record)
+            metadata.append(skipped_record(item, "parse_missing", "no parsed pages found"))
             review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason="parse missing", status="pending", confidence=0.0))
             continue
+        to_process.append((item, file_id, pages))
+
+    # Concurrent governance: 3 workers, each processes 1 file at a time
+    _lock = threading.Lock()
+    
+    def _govern_one(item, file_id, pages):
         joined = "\n".join(str(page.get("text", "")) for page in pages).strip()
         payload = build_payload(item, pages, joined, taxonomy=taxonomy)
         try:
             if mode == "real":
                 if gateway is None:
                     raise LLMGatewayError("real mode requires LLMGateway")
-                llm_attempted += 1
                 llm_data = gateway.call_json(
                     task_type=f"govern_documents:{task}",
                     prompt_version=PROMPT_VERSION,
@@ -223,44 +236,41 @@ def govern_workspace(
                     file_hash=str(item.get("sha256", "")),
                     input_payload=payload,
                     schema=GOVERNANCE_LLM_SCHEMA,
+                    extra_body={"reasoning_effort": "max"},
                 )
-                governed = governance_record_from_llm(item, pages, llm_data, mode="real_gateway")
+                return ("success", item, pages, llm_data, None)
             else:
-                governed = governance_record_from_llm(item, pages, local_governance(payload), mode="mock")
-            governed["governance_status"] = "governed"
-            governed["need_human_review"] = bool(
-                float(governed.get("confidence", 0) or 0) < threshold or governed.get("category_level1") == "其他资料"
-            )
-            metadata.append(governed)
-            fact_records = make_facts(file_id, governed)
-            facts.extend(fact_records)
-            relations.extend(make_relations(file_id, governed))
-            update_glossary(glossary_terms, file_id, governed)
-            if governed_has_fact_candidates(governed) and not fact_records:
-                review_items.append(
-                    review_item(
-                        file_id=file_id,
-                        source_file=governed.get("source_file"),
-                        reason="extracted fact missing evidence",
-                        status="pending",
-                        confidence=float(governed.get("confidence", 0) or 0),
-                    )
-                )
-            if governed["need_human_review"]:
-                review_items.append(
-                    review_item(
-                        file_id=file_id,
-                        source_file=governed.get("source_file"),
-                        reason="low confidence or other category",
-                        status="pending",
-                        confidence=float(governed.get("confidence", 0) or 0),
-                    )
-                )
+                return ("success", item, pages, local_governance(payload), None)
         except Exception as exc:
-            llm_failed += 1
-            errors.append({"error_code": "FILE_GOVERNANCE_FAILED", "file_id": file_id, "source_file": item.get("source_path"), "message": str(exc)})
-            metadata.append(skipped_record(item, "llm_failed", str(exc)))
-            review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason=f"llm failed: {exc}", status="pending", confidence=0.0))
+            return ("failed", item, None, None, str(exc))
+    
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [executor.submit(_govern_one, item, fid, pages) for item, fid, pages in to_process]
+        for future in as_completed(futures):
+            status, item, pages, llm_data, error = future.result()
+            file_id = str(item.get("file_id"))
+            with _lock:
+                if status == "failed":
+                    llm_failed += 1
+                    errors.append({"error_code": "FILE_GOVERNANCE_FAILED", "file_id": file_id, "source_file": item.get("source_path"), "message": error})
+                    metadata.append(skipped_record(item, "llm_failed", error))
+                    review_items.append(review_item(file_id=file_id, source_file=item.get("source_path"), reason=f"llm failed: {error}", status="pending", confidence=0.0))
+                else:
+                    llm_attempted += 1
+                    governed = governance_record_from_llm(item, pages, llm_data, mode="real_gateway" if mode=="real" else "mock")
+                    governed["governance_status"] = "governed"
+                    governed["need_human_review"] = bool(
+                        float(governed.get("confidence", 0) or 0) < threshold or governed.get("category_level1") == "其他资料"
+                    )
+                    metadata.append(governed)
+                    fact_records = make_facts(file_id, governed)
+                    facts.extend(fact_records)
+                    relations.extend(make_relations(file_id, governed))
+                    update_glossary(glossary_terms, file_id, governed)
+                    if governed_has_fact_candidates(governed) and not fact_records:
+                        review_items.append(review_item(file_id=file_id, source_file=governed.get("source_file"), reason="extracted fact missing evidence", status="pending", confidence=float(governed.get("confidence", 0) or 0)))
+                    if governed["need_human_review"]:
+                        review_items.append(review_item(file_id=file_id, source_file=governed.get("source_file"), reason="low confidence or other category", status="pending", confidence=float(governed.get("confidence", 0) or 0)))
 
     if mode == "mock":
         warnings.append("mock governance mode: no LLM Gateway call was made")

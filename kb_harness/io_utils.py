@@ -27,14 +27,28 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     path_obj = Path(path)
     if not path_obj.exists():
         return []
+    raw = path_obj.read_text(encoding="utf-8")
+    # Try whole-file JSON first (handles multiline text fields in .json files)
+    if path_obj.suffix == '.json':
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, list):
+                return [r for r in obj if isinstance(r, dict)]
+            if isinstance(obj, dict):
+                return [obj]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    # JSONL: line-by-line parsing using readlines for fidelity
     records: list[dict[str, Any]] = []
-    for line_no, line in enumerate(path_obj.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        record = json.loads(line)
-        if not isinstance(record, dict):
-            raise ValueError(f"JSONL record must be an object: {path_obj}:{line_no}")
-        records.append(record)
+    with path_obj.open("r", encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            record = json.loads(stripped)
+            if not isinstance(record, dict):
+                raise ValueError(f"JSONL record must be an object: {path_obj}:{line_no}")
+            records.append(record)
     return records
 
 

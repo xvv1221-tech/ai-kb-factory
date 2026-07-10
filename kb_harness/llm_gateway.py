@@ -79,6 +79,7 @@ class LLMGateway:
         file_hash: str,
         input_payload: dict[str, Any],
         schema: dict[str, Any] | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         prompt_text = "\n".join(message.get("content", "") for message in messages)
         input_hash = hashlib.sha256(json.dumps(input_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -138,6 +139,7 @@ class LLMGateway:
                     temperature=self.config.temperature,
                     timeout_seconds=self.config.timeout_seconds,
                     json_mode=self.config.json_mode,
+                    extra_body=extra_body or {},
                 )
                 raw_output_path, repaired_json_path, data = self.persist_outputs(cache_key, attempt, response.content)
                 validate_required_fields(data, required_fields)

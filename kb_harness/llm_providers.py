@@ -78,7 +78,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
 
-    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True) -> ProviderResponse:
+    def chat_json(self, *, model: str, messages: list[dict[str, str]], temperature: float, timeout_seconds: int, json_mode: bool = True, extra_body: dict[str, Any] | None = None) -> ProviderResponse:
         url = f"{self.base_url}/chat/completions"
         body = {
             "model": model,
@@ -87,6 +87,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        if extra_body:
+            body.update(extra_body)
         request = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),

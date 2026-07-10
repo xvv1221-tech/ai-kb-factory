@@ -8,8 +8,7 @@ Architecture:
 
 Layers:
   L0 ONBOARD    — domain model (entity types, relation types, work principles)
-  L1 PROJECT    — current project state (governance, entities, categories)
-  L1.5 QUALITY  — fact/opinion/judgment distribution
+  L1 PROJECT    — current project state (governance, entities, categories, quality)
   L2 SESSION    — recent work log, next steps
   L3 RETRIEVAL  — Agentic RAG strategy (agent decides search path, not passive)
 

@@ -3,12 +3,12 @@
 import json, os, time, urllib.request, shutil, sys
 from pathlib import Path
 
-sys.path.insert(0, "/Users/asus/Documents/ai-kb-factory-harness")
+sys.path.insert(0, "${HOME}/Documents/ai-kb-factory-harness")
 from kb_harness.io_utils import read_jsonl
 from kb_harness.path_utils import workspace_join
 from kb_harness.tool_result import utc_now
 
-ws = Path("/Users/asus/Documents/ai-kb-factory-harness/kb_workspace/suomike_002")
+ws = Path("${HOME}/Documents/ai-kb-factory-harness/kb_workspace/suomike_002")
 chunks = read_jsonl(workspace_join(ws, "chunks/chunks.jsonl"))
 print(f"Chunks: {len(chunks)}", flush=True)
 
@@ -16,7 +16,7 @@ for p in [ws/"indexes/vector", ws/"indexes/vector_manifest.json"]:
     if p.exists(): shutil.rmtree(p) if p.is_dir() else p.unlink()
 (ws/"indexes/vector").mkdir(parents=True, exist_ok=True)
 
-K = "sk-tevnvdzaffkxxrujepystcfjidildjxtlyoswdwozgeyfvnb"
+K = "${API_KEY_PLACEHOLDER}"
 U = "https://api.siliconflow.cn/v1/embeddings"
 M = "Qwen/Qwen3-VL-Embedding-8B"
 B = 32

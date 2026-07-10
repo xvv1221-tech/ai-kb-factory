@@ -91,7 +91,7 @@ def main() -> int:
             retriever=args.retriever,
             top_k=args.top_k,
             mode=args.mode,
-            provider_override=args.provider,
+            provider=args.provider,
             max_llm_calls=args.max_llm_calls or 200,
             max_token_budget=args.max_token_budget or 1_000_000,
         )
@@ -102,7 +102,7 @@ def main() -> int:
             result = bundle["results"][0]
             print(json.dumps({
                 "question": args.question,
-                "answer": result.get("final_answer", ""),
+                "answer": result.get("answer", ""),
                 "citations": result.get("citations", []),
                 "status": result.get("status", "unknown"),
             }, ensure_ascii=False, indent=2))

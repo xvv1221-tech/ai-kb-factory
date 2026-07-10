@@ -2,8 +2,8 @@
 """Batch embed all chunks using SiliconFlow API."""
 import json, os, sys, time
 
-sys.path.insert(0, "/Users/asus/Documents/ai-kb-factory-harness")
-os.environ["SILICONFLOW_API_KEY"] = "sk-tevnvdzaffkxxrujepystcfjidildjxtlyoswdwozgeyfvnb"
+sys.path.insert(0, "${HOME}/Documents/ai-kb-factory-harness")
+os.environ["SILICONFLOW_API_KEY"] = "${API_KEY_PLACEHOLDER}"
 
 from pathlib import Path
 from kb_harness.embedding_gateway import EmbeddingGateway
@@ -12,7 +12,7 @@ from kb_harness.path_utils import workspace_join
 from kb_harness.tool_result import utc_now
 import shutil
 
-workspace = Path("/Users/asus/Documents/ai-kb-factory-harness/kb_workspace/suomike_001")
+workspace = Path("${HOME}/Documents/ai-kb-factory-harness/kb_workspace/suomike_001")
 
 # Clean old
 for p in [workspace / "indexes/vector", workspace / "indexes/vector_manifest.json"]:

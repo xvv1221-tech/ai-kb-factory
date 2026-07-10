@@ -5,5 +5,5 @@ import subprocess, json, os, sys, time, shutil, urllib.request, sqlite3
 from pathlib import Path
 from collections import defaultdict
 
-BASE = "/Users/asus/Documents/ai-kb-factory-harness"
-VENV = "/Users/asus/.hermes/hermes...[truncated]
+BASE = "${HOME}/Documents/ai-kb-factory-harness"
+VENV = "${HOME}/.hermes/hermes...[truncated]

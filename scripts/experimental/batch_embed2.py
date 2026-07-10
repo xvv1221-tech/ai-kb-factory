@@ -2,19 +2,19 @@
 """Direct SiliconFlow batch embedder — bypass gateway, better error handling."""
 import json, os, sys, time, urllib.request, urllib.error
 
-sys.path.insert(0, "/Users/asus/Documents/ai-kb-factory-harness")
+sys.path.insert(0, "${HOME}/Documents/ai-kb-factory-harness")
 from kb_harness.io_utils import read_jsonl, write_jsonl, write_json
 from kb_harness.path_utils import workspace_join
 from kb_harness.tool_result import utc_now
 from pathlib import Path
 import shutil
 
-API_KEY = "sk-tevnvdzaffkxxrujepystcfjidildjxtlyoswdwozgeyfvnb"
+API_KEY = "${API_KEY_PLACEHOLDER}"
 API_URL = "https://api.siliconflow.cn/v1/embeddings"
 MODEL = "Qwen/Qwen3-VL-Embedding-8B"
 BATCH = 32
 
-workspace = Path("/Users/asus/Documents/ai-kb-factory-harness/kb_workspace/suomike_001")
+workspace = Path("${HOME}/Documents/ai-kb-factory-harness/kb_workspace/suomike_001")
 
 # Clean
 for p in [workspace / "indexes/vector", workspace / "indexes/vector_manifest.json"]:

@@ -83,7 +83,7 @@ class LLMGateway:
     ) -> dict[str, Any]:
         prompt_text = "\n".join(message.get("content", "") for message in messages)
         input_hash = hashlib.sha256(json.dumps(input_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        cache_key = self.cache_key_v2(file_hash=file_hash, task_type=task_type, model=self.config.model, prompt_version=prompt_version, input_hash=input_hash, extra_body=extra_body) if hasattr(self, 'cache_key_v2') else cache_key = self.cache_key_v2(file_hash=file_hash, task_type=task_type, model=self.config.model, prompt_version=prompt_version, input_hash=input_hash, extra_body=extra_body) if hasattr(self, 'cache_key_v2') else self.cache_key(file_hash=file_hash, task_type=task_type, model=self.config.model, prompt_version=prompt_version, input_hash=input_hash)
+        cache_key = self.cache_key(file_hash=file_hash, task_type=task_type, model=self.config.model, prompt_version=prompt_version, input_hash=input_hash, extra_body=extra_body)
         cached = self.load_cache(cache_key) if self.config.cache_enabled else None
         if cached is not None:
             self.log_call(
@@ -199,8 +199,9 @@ class LLMGateway:
         repaired_path.write_text(repaired + "\n", encoding="utf-8")
         return str(raw_path), str(repaired_path), data
 
-    def cache_key(self, *, file_hash: str, task_type: str, model: str, prompt_version: str, input_hash: str) -> str:
-        payload = f"{file_hash}|{task_type}|{model}|{prompt_version}|{input_hash}"
+    def cache_key(self, *, file_hash: str, task_type: str, model: str, prompt_version: str, input_hash: str, extra_body: dict | None = None) -> str:
+        extra = json.dumps(extra_body, sort_keys=True) if extra_body else ""
+        payload = f"{file_hash}|{task_type}|{model}|{prompt_version}|{input_hash}|{extra}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
     def load_cache(self, cache_key: str) -> dict[str, Any] | None:
